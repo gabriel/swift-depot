@@ -10,14 +10,14 @@ update dependencies and build your project.
 
 ## Install
 
-The [release archive](https://github.com/gabriel/swiftdepot/releases) targets
+The [release archive](https://github.com/gabriel/swift-depot/releases) targets
 macOS 15 or newer on Apple Silicon. Install Git and Xcode with Swift 6.3 or
 newer. To pin the CLI with [mise](https://mise.jdx.dev/), add this entry to
 `mise.toml` and run `mise install`.
 
 ```toml
 [tools]
-"github:gabriel/swiftdepot" = "0.1.0"
+"github:gabriel/swift-depot" = "0.1.0"
 ```
 
 Run `mise exec -- swiftdepot --version` to verify the installation.

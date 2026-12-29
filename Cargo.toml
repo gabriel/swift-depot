@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97.1"
 license = "AGPL-3.0-only"
 description = "Restore locked Swift packages into private Xcode and SwiftPM workspaces"
-repository = "https://github.com/gabriel/swiftdepot"
+repository = "https://github.com/gabriel/swift-depot"
 publish = false
 
 [dependencies]

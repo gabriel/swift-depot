@@ -21,6 +21,11 @@ pub struct Pin {
     state: State,
 }
 
+pub struct Installed {
+    pub digest: String,
+    pub fetched: bool,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct State {
@@ -154,10 +159,11 @@ impl Pin {
         Ok(())
     }
 
-    pub fn install(&self, sources: &Path, checkouts: &Path, offline: bool) -> Result<String> {
+    pub fn install(&self, sources: &Path, checkouts: &Path, offline: bool) -> Result<Installed> {
         let revision = self.state.revision.as_str();
         let id = key(&[b"source", self.location.as_bytes(), revision.as_bytes()]);
         let entry = sources.join(&id);
+        let mut fetched = false;
         if !entry.try_exists()? {
             ensure!(!offline, "missing source in offline mode");
             let _lock = lock(&sources.join(format!("{id}.lock")))?;
@@ -170,6 +176,7 @@ impl Pin {
                 let temp = tempfile::tempdir_in(sources)?;
                 let tree = temp.path().join("tree");
                 self.fetch(&tree)?;
+                fetched = true;
                 fs::write(temp.path().join("sha256"), digest(&tree)?)?;
                 fs::rename(temp.path(), &entry)?;
             }
@@ -179,7 +186,10 @@ impl Pin {
         copy_tree(&entry.join("tree"), &private)?;
         verify(&private, &expected)
             .with_context(|| format!("invalid cache entry {}", entry.display()))?;
-        Ok(expected)
+        Ok(Installed {
+            digest: expected,
+            fetched,
+        })
     }
 }
 

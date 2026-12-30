@@ -29,6 +29,9 @@ struct Args {
     /// Print a versioned JSON object instead of the package path.
     #[arg(long, global = true)]
     json: bool,
+    /// Print the JSON report with elapsed time, fetch count and cache reuse.
+    #[arg(long, global = true)]
+    json_stats: bool,
     /// Maximum concurrent installations.
     #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(1..=32))]
     jobs: u32,
@@ -43,6 +46,17 @@ struct RestoreReport {
     graph_id: String,
     fingerprint: String,
     pin_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats: Option<RestoreStats>,
+}
+
+// Per-invocation measurements never enter a receipt or a fingerprint.
+#[derive(Default, Serialize)]
+struct RestoreStats {
+    elapsed_ms: u128,
+    fetched_pins: usize,
+    native_resolution: bool,
+    reused_workspace: bool,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -67,6 +81,7 @@ impl Receipt {
             graph_id: graph.id.clone(),
             fingerprint,
             pin_count: graph.pins.len(),
+            stats: None,
         })
     }
 
@@ -138,7 +153,7 @@ impl Receipt {
 }
 
 impl Args {
-    fn restore(&self, graph: &Graph) -> Result<RestoreReport> {
+    fn restore(&self, graph: &Graph, stats: &mut RestoreStats) -> Result<RestoreReport> {
         for subdir in ["graphs", "sources", "artifacts"] {
             fs::create_dir_all(self.cache.join(subdir))?;
         }
@@ -159,18 +174,26 @@ impl Args {
         let mut cached = Receipt::load(&path)?;
         // Serialize native discovery on missing graphs or evicted artifacts.
         // Unrelated graphs and warm materializations proceed concurrently.
-        let needs_resolution = match &cached {
-            Some(receipt) => !existing && !receipt.artifact_store(&self.cache)?.try_exists()?,
-            None => true,
+        let needs_resolution = |cached: Option<&Receipt>| -> Result<bool> {
+            let Some(receipt) = cached else {
+                return Ok(true);
+            };
+            Ok(!existing && !receipt.artifact_store(&self.cache)?.try_exists()?)
         };
-        let _writer = if needs_resolution {
-            ensure!(!self.offline, "no complete validated graph in offline mode");
+        let writer = if needs_resolution(cached.as_ref())? {
+            if self.offline {
+                ensure!(cached.is_some(), "no validated graph in offline mode");
+                anyhow::bail!("missing binary artifacts in offline mode");
+            }
             let writer = lock(&path.with_extension("lock"))?;
             cached = Receipt::load(&path)?;
-            Some(writer)
+            // Another process may have filled the cache while we waited.
+            // Let all waiting worktrees copy it concurrently in that case.
+            needs_resolution(cached.as_ref())?.then_some(writer)
         } else {
             None
         };
+        stats.reused_workspace = existing;
         let verify_existing = |receipt: &Receipt| -> Result<RestoreReport> {
             receipt
                 .verify_workspace(graph, &destination)
@@ -187,7 +210,7 @@ impl Args {
         let checkouts = dir.join("checkouts");
         let artifacts = dir.join("artifacts");
         fs::create_dir(&checkouts)?;
-        let sources = graph
+        let installed = graph
             .pins
             .par_iter()
             .map(|pin| {
@@ -195,23 +218,31 @@ impl Args {
                     .with_context(|| format!("installing {}", pin.identity))
             })
             .collect::<Result<Vec<_>>>()?;
+        stats.fetched_pins = installed.iter().filter(|pin| pin.fetched).count();
+        let sources = installed
+            .into_iter()
+            .map(|pin| pin.digest)
+            .collect::<Vec<_>>();
 
         let receipt = match cached {
-            Some(receipt) if receipt.artifact_store(&self.cache)?.try_exists()? => {
+            Some(receipt) if writer.is_none() => {
                 ensure!(
                     sources == receipt.sources,
                     "source cache disagrees with validated graph"
                 );
-                copy_tree(&receipt.artifact_store(&self.cache)?, &artifacts)?;
-                verify(&artifacts, &receipt.artifact_hash)?;
+                let object = receipt.artifact_store(&self.cache)?;
+                copy_tree(&object, &artifacts)?;
+                verify(&artifacts, &receipt.artifact_hash).with_context(|| {
+                    format!("invalid artifact cache entry {}", object.display())
+                })?;
                 eprintln!("swiftdepot: restored validated graph");
                 receipt
             }
             previous => {
-                ensure!(!self.offline, "missing binary artifacts in offline mode");
                 eprintln!("swiftdepot: validating graph with the native resolver");
                 fs::create_dir(&artifacts)?;
                 graph.write_state(dir, dir, &[])?;
+                stats.native_resolution = true;
                 self.input.resolve(dir)?;
                 graph.unchanged()?;
                 let resolved = Receipt {
@@ -227,6 +258,7 @@ impl Args {
                 }
                 resolved.verify_sources(graph, dir)?;
                 resolved.publish(&self.cache, dir, &path)?;
+                drop(writer);
                 resolved
             }
         };
@@ -247,14 +279,20 @@ fn main() -> Result<()> {
         .num_threads(args.jobs as usize)
         .build_global()?;
     let graph = args.input.graph()?;
-    let report = args.restore(&graph)?;
+    let mut stats = RestoreStats::default();
+    let mut report = args.restore(&graph, &mut stats)?;
     graph.unchanged()?;
+    let elapsed = start.elapsed();
     eprintln!(
         "swiftdepot: {} pins in {:.3}s",
         graph.pins.len(),
-        start.elapsed().as_secs_f64()
+        elapsed.as_secs_f64()
     );
-    if args.json {
+    if args.json || args.json_stats {
+        if args.json_stats {
+            stats.elapsed_ms = elapsed.as_millis();
+            report.stats = Some(stats);
+        }
         println!("{}", serde_json::to_string(&report)?);
     } else {
         println!("{}", report.packages_path.display());

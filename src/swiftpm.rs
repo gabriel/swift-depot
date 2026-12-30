@@ -6,7 +6,7 @@ use crate::pins::{self, Pin};
 use crate::prebuilt::Prebuilt;
 use crate::store::{key, run};
 use crate::timing::Timings;
-use crate::workspace;
+use crate::{toolchain, workspace};
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -92,39 +92,6 @@ fn additional_inputs(
     Ok((inputs, locals))
 }
 
-fn version(program: &str, flag: &str) -> Result<Vec<u8>> {
-    let output = Command::new(program).arg(flag).output()?;
-    ensure!(
-        output.status.success(),
-        "could not determine {program} version"
-    );
-    Ok(output.stdout)
-}
-
-// Avoid starting Xcode just to identify the compiler on a warm restore.
-// Keep the exact same key as `xcodebuild -version`. Respect custom wrappers
-// and fall back to the executable for nonstandard installations.
-fn selected_xcode() -> Option<Vec<u8>> {
-    let executable = env::split_paths(&env::var_os("PATH")?)
-        .map(|dir| dir.join("xcodebuild"))
-        .find(|path| path.is_file())?;
-    if executable != Path::new("/usr/bin/xcodebuild") {
-        return None;
-    }
-    let developer = version("/usr/bin/xcode-select", "-p").ok()?;
-    let directory = Path::new(std::str::from_utf8(&developer).ok()?.trim());
-    let plist = directory.parent()?.join("version.plist");
-    let output = Command::new("/usr/bin/plutil")
-        .args(["-convert", "json", "-o", "-"])
-        .arg(plist)
-        .output()
-        .ok()?;
-    let info: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let release = info["CFBundleShortVersionString"].as_str()?;
-    let build = info["ProductBuildVersion"].as_str()?;
-    Some(format!("Xcode {release}\nBuild version {build}\n").into_bytes())
-}
-
 // Native manifest evaluation can run Git in the project's own checkout,
 // too. A newly spawned fsmonitor daemon can inherit SwiftPM's pipes and
 // keep resolution waiting. Append the override to preserve caller settings.
@@ -149,7 +116,7 @@ fn run_resolver(command: &mut Command) -> Result<()> {
 }
 
 impl Input {
-    pub fn graph(&self, timing: &Timings) -> Result<Graph> {
+    pub fn graph(&self, cache: &Path, timing: &Timings) -> Result<Graph> {
         let (manifest, lockfile, scheme, version) = match self {
             Self::Xcode { project, scheme } => (
                 if workspace::is_workspace(project) {
@@ -163,15 +130,13 @@ impl Input {
                     project.join("project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
                 },
                 scheme.as_str(),
-                timing.toolchain.measure(|| {
-                    selected_xcode().map_or_else(|| version("xcodebuild", "-version"), Ok)
-                })?,
+                timing.toolchain.measure(toolchain::xcode)?,
             ),
             Self::Package { directory, .. } => (
                 directory.join("Package.swift"),
                 directory.join("Package.resolved"),
                 "",
-                timing.toolchain.measure(|| version("swift", "--version"))?,
+                timing.toolchain.measure(|| toolchain::swift(cache))?,
             ),
         };
         let root = lockfile.parent().unwrap();
@@ -441,14 +406,6 @@ impl Graph {
             local_dependencies,
             prebuilts,
         })
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn standard_xcode_uses_the_same_graph_as_the_version_command() {
-    if let Some(identity) = selected_xcode() {
-        assert_eq!(identity, version("xcodebuild", "-version").unwrap());
     }
 }
 

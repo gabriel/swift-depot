@@ -5,6 +5,8 @@ mod prebuilt;
 mod store;
 mod swiftpm;
 mod timing;
+mod toolchain;
+mod verification;
 mod workspace;
 
 use anyhow::{Context, Result, ensure};
@@ -18,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use swiftpm::{Graph, Input};
 use timing::Timings;
+use verification::Verification;
 
 /// Restore locked Swift dependencies. Prints the private package directory by default.
 #[derive(Parser)]
@@ -32,6 +35,9 @@ struct Args {
     /// Require a previously validated graph and never fetch or resolve.
     #[arg(long)]
     offline: bool,
+    /// Reuse verified digests for unchanged file metadata in trusted private workspaces.
+    #[arg(long)]
+    incremental: bool,
     /// Print a versioned JSON object instead of the package path.
     #[arg(long, global = true)]
     json: bool,
@@ -76,6 +82,7 @@ struct RestoreStats {
     fetched_pins: usize,
     native_resolution: bool,
     reused_workspace: bool,
+    reused_tree_digests: usize,
 }
 
 #[derive(Default, Serialize)]
@@ -164,18 +171,18 @@ impl Receipt {
         ))
     }
 
-    fn verify_sources(&self, graph: &Graph, dir: &Path, timing: &Timings) -> Result<()> {
+    fn verify_sources(&self, graph: &Graph, dir: &Path, checks: &Verification<'_>) -> Result<()> {
         ensure!(self.sources.len() == graph.pins.len(), "wrong source count");
         graph
             .pins
             .par_iter()
             .zip(&self.sources)
             .try_for_each(|(pin, hash)| {
-                timing.verify(&dir.join("checkouts").join(pin.name()), hash)
+                checks.verify(&dir.join("checkouts").join(pin.name()), hash)
             })
     }
 
-    fn verify_workspace(&self, graph: &Graph, dir: &Path, timing: &Timings) -> Result<()> {
+    fn verify_workspace(&self, graph: &Graph, dir: &Path, checks: &Verification<'_>) -> Result<()> {
         ensure!(
             dir.symlink_metadata()?.is_dir() && dir.join("checkouts").symlink_metadata()?.is_dir(),
             "expected private package directories"
@@ -188,10 +195,10 @@ impl Receipt {
             "artifact records, prebuilts or local dependencies changed"
         );
         let (sources, artifacts) = rayon::join(
-            || self.verify_sources(graph, dir, timing),
+            || self.verify_sources(graph, dir, checks),
             || {
                 self.binary_trees()
-                    .try_for_each(|(name, hash)| timing.verify(&dir.join(name), hash))
+                    .try_for_each(|(name, hash)| checks.verify(&dir.join(name), hash))
             },
         );
         sources?;
@@ -251,10 +258,6 @@ impl Args {
             .scratch
             .as_ref()
             .context("--scratch is required for restores")?;
-        fs::create_dir_all(&self.cache)?;
-        let _reader = timing
-            .lock_wait
-            .measure(|| cache::guard(&self.cache, false))?;
         fs::create_dir_all(scratch)?;
         let scratch = scratch.canonicalize()?;
         for subdir in ["graphs", "sources", "artifacts"] {
@@ -307,16 +310,29 @@ impl Args {
             (_, _, true) => CacheStatus::WorkspaceHit,
             _ => CacheStatus::CacheHit,
         };
+        let checks = Verification::new(
+            timing,
+            &destination,
+            self.incremental,
+            existing && cached.is_some(),
+        );
         let verify_existing = |receipt: &Receipt| -> Result<()> {
             receipt
-                .verify_workspace(graph, &destination, timing)
+                .verify_workspace(graph, &destination, &checks)
                 .with_context(|| format!("move {} aside and retry", destination.display()))?;
             eprintln!("swiftdepot: verified existing workspace");
             Ok(())
         };
         if existing && let Some(receipt) = &cached {
-            verify_existing(receipt)?;
-            return receipt.report(graph, destination, timing);
+            // Hash project-owned local binaries alongside the private trees.
+            let (verified, report) = rayon::join(
+                || verify_existing(receipt),
+                || receipt.report(graph, destination.clone(), timing),
+            );
+            verified?;
+            let report = report?;
+            stats.reused_tree_digests = checks.finish();
+            return Ok(report);
         }
 
         let staging = tempfile::tempdir_in(&scratch)?;
@@ -332,7 +348,7 @@ impl Args {
                     &self.cache.join("sources"),
                     &checkouts,
                     self.offline,
-                    timing,
+                    &checks,
                 )
                 .with_context(|| format!("installing {}", pin.identity))
             })
@@ -356,7 +372,7 @@ impl Args {
                     let object = Receipt::artifact_store(&self.cache, hash)?;
                     let tree = dir.join(name);
                     timing.copy_tree(&object, &tree)?;
-                    timing.verify(&tree, hash).with_context(|| {
+                    checks.verify(&tree, hash).with_context(|| {
                         format!("invalid artifact cache entry {}", object.display())
                     })?;
                 }
@@ -380,10 +396,10 @@ impl Args {
                     } else {
                         Some(PrebuiltTree {
                             records: state.prebuilts,
-                            hash: timing.digest(&dir.join("prebuilts"))?,
+                            hash: checks.digest(&dir.join("prebuilts"))?,
                         })
                     },
-                    artifact_hash: timing.digest(&artifacts)?,
+                    artifact_hash: checks.digest(&artifacts)?,
                 };
                 if let Some(previous) = previous {
                     ensure!(
@@ -391,7 +407,7 @@ impl Args {
                         "restored artifacts disagree with validated graph"
                     );
                 }
-                resolved.verify_sources(graph, dir, timing)?;
+                resolved.verify_sources(graph, dir, &checks)?;
                 resolved
             }
         };
@@ -418,6 +434,7 @@ impl Args {
         if !existing {
             fs::rename(dir, &destination)?;
         }
+        stats.reused_tree_digests = checks.finish();
         Ok(report)
     }
 }
@@ -429,7 +446,7 @@ fn main() -> Result<()> {
         Command::Restore(input) => input,
         Command::Cache { action } => {
             ensure!(
-                args.scratch.is_none() && !args.json_stats && !args.offline,
+                args.scratch.is_none() && !args.json_stats && !args.offline && !args.incremental,
                 "cache commands take --cache and optional --json"
             );
             return cache::run(&args.cache, action, args.json);
@@ -439,7 +456,12 @@ fn main() -> Result<()> {
         .num_threads(args.jobs as usize)
         .build_global()?;
     let mut stats = RestoreStats::default();
-    let graph = input.graph(&stats.timings_us)?;
+    fs::create_dir_all(&args.cache)?;
+    let _reader = stats
+        .timings_us
+        .lock_wait
+        .measure(|| cache::guard(&args.cache, false))?;
+    let graph = input.graph(&args.cache, &stats.timings_us)?;
     let mut report = args.restore(input, &graph, &mut stats)?;
     graph.unchanged()?;
     let elapsed = start.elapsed();

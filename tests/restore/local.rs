@@ -175,8 +175,21 @@ fn xcode_rebinds_binaries_and_only_caches_downloaded_artifacts() {
         state["object"]["artifacts"][1]["path"],
         json!(local.join(".build/Local.xcframework"))
     );
+    let incremental = || {
+        report(fixture.swiftdepot("Second-scratch").args([
+            "--offline",
+            "--incremental",
+            "--json-stats",
+            "xcode",
+            "Second/App.xcodeproj",
+            "--scheme",
+            "App",
+        ]))
+    };
+    assert_eq!(incremental()["fingerprint"], warm["fingerprint"]);
     fs::write(build.join("Info.plist"), "rebuilt").unwrap();
-    let rebuilt = report(&mut restore("Second", true));
+    let rebuilt = incremental();
+    assert_eq!(rebuilt["stats"]["reused_tree_digests"], 2);
     assert_eq!(warm["graph_id"], rebuilt["graph_id"]);
     assert_ne!(warm["fingerprint"], rebuilt["fingerprint"]);
     fs::remove_dir_all(&build).unwrap();

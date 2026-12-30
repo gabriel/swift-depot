@@ -1,5 +1,5 @@
 use crate::store::{key, run};
-use crate::timing::Timings;
+use crate::verification::Verification;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -177,8 +177,9 @@ impl Pin {
         sources: &Path,
         checkouts: &Path,
         offline: bool,
-        timing: &Timings,
+        checks: &Verification<'_>,
     ) -> Result<Installed> {
+        let timing = checks.timing;
         let revision = self.state.revision.as_str();
         let id = key(&[b"source-v2", self.location.as_bytes(), revision.as_bytes()]);
         let entry = sources.join(&id);
@@ -203,7 +204,7 @@ impl Pin {
         let expected = fs::read_to_string(entry.join("sha256"))?;
         let private = checkouts.join(self.name());
         timing.copy_tree(&entry.join("tree"), &private)?;
-        timing
+        checks
             .verify(&private, &expected)
             .with_context(|| format!("invalid cache entry {}", entry.display()))?;
         Ok(Installed {

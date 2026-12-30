@@ -1,45 +1,67 @@
 # SwiftDepot
 
-SwiftDepot restores the exact Git revisions and binary artifacts in
-`Package.resolved` into a private workspace. A shared cache lets several
-worktrees reuse downloads without sharing editable checkouts. The Rust CLI
-works with Xcode projects and standalone Swift packages.
+[![Latest release](https://img.shields.io/github/v/release/gabriel/swift-depot)](https://github.com/gabriel/swift-depot/releases/latest)
+[![macOS tests and packaging](https://github.com/gabriel/swift-depot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gabriel/swift-depot/actions/workflows/ci.yml)
 
-SwiftDepot needs a lockfile. Use Xcode or SwiftPM to choose new versions,
-update dependencies and build your project.
+SwiftDepot is a **shared dependency cache for Xcode and Swift Package Manager**
+on macOS. This Rust CLI reads `Package.resolved`, restores the pinned Git
+revisions and any remote binary artifacts discovered by the native resolver,
+and prints a private package directory for your build.
+
+If you switch between Git worktrees or run several CI jobs on the same Mac,
+each checkout can reuse downloads while keeping its own writable files.
+A second worktree can restore **offline** after the first one fills the cache.
+Edits in one workspace stay there. If verification detects an edit, SwiftDepot
+stops and leaves the files in place.
+
+Use Xcode or SwiftPM to select versions, update the lockfile and compile your
+code. SwiftDepot handles the restore between those steps. It works best when
+you reuse dependencies across builds. [See the measurements](#performance)
+before adding it to a one-off job.
 
 ## Install
 
-The [release archive](https://github.com/gabriel/swift-depot/releases) targets
-macOS 15 or newer on Apple Silicon. Install Git and Xcode with Swift 6.3 or
-newer. To pin the CLI with [mise](https://mise.jdx.dev/), add this entry to
-`mise.toml` and run `mise install`.
+The [release archive](https://github.com/gabriel/swift-depot/releases/latest)
+targets Apple Silicon on macOS 15 or newer. Install Git and Xcode with Swift
+6.3 or newer. The archive includes an ad hoc signed executable. Each release
+provides `SHA256SUMS`.
+
+To pin the CLI with [mise](https://mise.jdx.dev/), add this entry to
+`mise.toml`, run `mise install`, then `mise exec -- swiftdepot --version`.
 
 ```toml
 [tools]
 "github:gabriel/swift-depot" = "0.1.0"
 ```
 
-Run `mise exec -- swiftdepot --version` to verify the installation.
+The examples below assume mise is active in the shell. The versioned manifest
+fix and `--json-stats` are newer than v0.1.0. [Build from source](#development)
+to try them.
 
 ## Use it
 
-Use one cache per trusted user and a separate scratch directory for each
-checkout. These examples assume mise is active in the shell.
+Keep one cache per trusted user and a separate scratch directory per
+worktree. The CLI writes an absolute path to stdout and diagnostics to stderr.
+Check the exit status before passing the path to your build.
+
+### Xcode project
+
+SwiftDepot reads the shared lockfile at
+`MyApp.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`.
+Use the same project and scheme for the restore and the build.
 
 ```sh
 set -eu
-cache="$HOME/Library/Caches/swiftdepot"
-scratch="$PWD/.build/swiftdepot"
-packages="$(swiftdepot --cache "$cache" --scratch "$scratch" \
-  xcode MyApp.xcodeproj --scheme MyApp)"
+packages="$(swiftdepot --cache "$HOME/Library/Caches/swiftdepot" \
+  --scratch "$PWD/.build/swiftdepot" xcode MyApp.xcodeproj --scheme MyApp)"
 xcodebuild -project MyApp.xcodeproj -scheme MyApp \
   -clonedSourcePackagesDirPath "$packages" \
   -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates build
 ```
 
-For a package with both `Package.swift` and `Package.resolved`, run these
-commands from the package root.
+### Standalone Swift package
+
+Run from the directory containing `Package.swift` and `Package.resolved`.
 
 ```sh
 set -eu
@@ -48,16 +70,72 @@ packages="$(swiftdepot --cache "$HOME/Library/Caches/swiftdepot" \
 swift build --scratch-path "$packages" --force-resolved-versions
 ```
 
-Add `--offline` before the subcommand to require a validated cache entry.
-It applies to the restore only. Set `--jobs` to limit concurrent installs
-(default 6, range 1–32).
+For either command, put `--offline` before the subcommand to forbid Git
+fetches and native resolution during restore. It still checks the toolchain
+and verifies files. The subsequent build has its own network behavior.
+Use `--jobs N` to limit concurrent installs (default 6, range 1–32).
+
+## Architecture
+
+```text
+Package.resolved + project or manifest + toolchain
+                        |
+                   SwiftDepot
+                        |
+        Shared cache for one trusted user
+        Git sources  |  artifacts  |  graph receipts
+                /                         \
+    private scratch A                private scratch B
+    checkouts, artifacts,            checkouts, artifacts,
+    workspace-state.json             workspace-state.json
+             |                                |
+      build in worktree A              build in worktree B
+```
+
+1. **Identify the graph.** SwiftDepot hashes the lockfile bytes, project
+   file or root manifest, scheme where applicable, toolchain version,
+   `TOOLCHAINS` and host architecture. For standalone packages it includes
+   each `Package@swift-*.swift` filename and its contents. A graph change
+   selects another directory under the same scratch root.
+2. **Restore sources.** Workers fetch missing HTTPS Git pins in parallel,
+   one commit deep. A source entry is keyed by URL and revision, so changing
+   one dependency can reuse the others. Each private copy is verified.
+3. **Validate once per graph.** On a miss, SwiftDepot seeds SwiftPM workspace
+   state and runs locked `xcodebuild` or `swift package resolve`. The native
+   tool evaluates manifests and checks remote binary downloads. SwiftDepot
+   checks the resulting pins and artifact paths, hashes the extracted files,
+   and saves a receipt with the source digests and relative artifact records.
+   Per-entry locks and atomic publication coordinate simultaneous restores.
+4. **Reuse verified contents.** A fresh worktree gets private copies, using
+   copy-on-write clones on APFS where available. SwiftDepot checks the
+   contents and rewrites artifact paths for the destination. An existing
+   workspace is verified in place against its receipt. Both paths skip
+   native resolution when the required cache data is present.
+
+## Performance
+
+Median wall time for a release build versus
+`swift package --force-resolved-versions resolve` on an M2 Pro Mac with APFS,
+macOS 27.3 and Swift 6.4.4. Seven trials used six local Git repositories
+with 100 generated 4 KiB Swift files each. Times include process startup.
+They exclude network transfers, binary downloads and compilation.
+
+| Restore | SwiftDepot | SwiftPM |
+| --- | ---: | ---: |
+| Empty caches, new workspace | 1.344 s | 1.299 s |
+| Warm caches, new workspace | 0.221 s | 0.491 s |
+| Warm caches, same workspace | 0.149 s | 0.282 s |
+
+The first restore took longer because SwiftDepot populated and checked the
+cache as well as running SwiftPM. Warm restores avoided the resolver, but
+still read files to verify them. With 6,000 files the gap narrowed. See the
+[evaluation and reproduction steps](docs/evaluation.md) for both workloads,
+limitations and proposed improvements.
 
 ## JSON interface
 
-Pass `--json` to either subcommand for one JSON object on stdout. Without
-that flag stdout contains only the absolute package directory. Diagnostics
-go to stderr. Check the exit status before consuming output. Failed restores
-return a nonzero status and no result.
+Use `--json` with either subcommand for one JSON object on stdout. Failed
+restores return a nonzero status and no result.
 
 ```sh
 swiftdepot --cache "$HOME/Library/Caches/swiftdepot" \
@@ -67,48 +145,55 @@ swiftdepot --cache "$HOME/Library/Caches/swiftdepot" \
 | Field | Meaning |
 | --- | --- |
 | `schema_version` | Integer `1`. Reject unsupported versions and ignore additional fields. |
-| `packages_path` | Absolute path to the private package directory for the consumer. |
+| `packages_path` | Absolute path to the private package directory. |
 | `graph_id` | Opaque identifier for the locked inputs, toolchain and architecture. |
 | `fingerprint` | 64 lowercase hexadecimal characters identifying the graph and verified source and artifact contents. |
 | `pin_count` | Number of Git dependencies restored. |
 
 Use `fingerprint` as the dependency input to a downstream build key. Include
-your own sources, build settings and native toolchain in that key too. The
-fingerprint is independent of the scratch path. It can change when the
-cache format changes. Treat all cache paths and receipts as private.
+your own sources, settings and native toolchain too. The fingerprint is
+independent of the scratch path and may change with the cache format.
+
+Use `--json-stats` in place of `--json` to add a `stats` object. It reports
+`elapsed_ms`, the number of Git revisions fetched by this invocation
+(`fetched_pins`), and two booleans, `native_resolution` and
+`reused_workspace`. For example, after a source eviction SwiftDepot can
+fetch a missing revision without running the resolver. Statistics stay
+out of the fingerprint.
 
 ## Storage and limits
 
-SwiftDepot fetches missing HTTPS Git revisions in parallel. The first
-restore uses the native resolver with locked versions to evaluate manifests
-and validate binary artifacts. Per-entry locks and atomic renames prevent
-concurrent restores from publishing incomplete entries. Subsequent restores
-verify the contents and use private copies, including copy-on-write clones
-on APFS. An existing workspace is verified in place.
-
-Use trusted projects and a private cache. A restore can run package
-manifests. If a digest differs, inspect the path in the error and move it
-aside before retrying. Save any edits before clearing disposable directories.
-There is no automatic eviction.
-
-The CLI supports v2 and v3 lockfiles with HTTPS Git pins and SwiftPM's v7
-workspace layout. Registry packages, mirrors, submodules and packages that
-need the complete Git history should use native resolution. A change to
-SwiftPM's workspace format may require a SwiftDepot update.
+- Use trusted projects and private cache storage. Native resolution can run
+  package manifests. Avoid sharing a writable cache across trust boundaries.
+- SwiftDepot supports v2 and v3 lockfiles with HTTPS Git pins and SwiftPM's
+  v7 workspace layout. Use native resolution for registries, mirrors,
+  submodules and packages requiring full Git history. Changes to the
+  workspace format may require a SwiftDepot update.
+- An offline miss means the required data is unavailable. Retry online
+  with the same inputs and cache. If a digest differs, inspect the reported
+  path and save any edits before moving it aside and retrying.
+- There is no automatic eviction. Stop active restores and builds before
+  clearing disposable directories. Removing the shared cache requires
+  another online validation even if a private workspace survives.
 
 ## Development
 
 ```sh
 mise install
+mise exec -- cargo build --locked --release
+target/release/swiftdepot --version
 mise exec -- cargo fmt --all --check
 mise exec -- cargo clippy --locked --all-targets -- -D warnings
 mise exec -- cargo test --locked
 mise exec -- scripts/package.sh
 ```
 
-The tests use local Git repositories, a fixture for Xcode resolution and
-real SwiftPM resolution. Tagged releases rerun the checks and publish the
-tested archive and `SHA256SUMS` when the tag matches the Cargo version.
+Tests use local Git repositories, a fixture for Xcode resolution and real
+SwiftPM resolution and compilation. CI exercises the packaged CLI before
+publishing the tested archive and checksums on a matching version tag.
+
+[Report an issue](https://github.com/gabriel/swift-depot/issues/new) with
+your SwiftDepot and Xcode versions, the subcommand, and redacted diagnostics.
 
 Extracted from [Hancho](https://github.com/gabriel/hancho/tree/14d743eabdff348d774ec4e9dd87d9ad9854cea9/tools/swiftdepot).
 Licensed under [AGPL-3.0-only](LICENSE).

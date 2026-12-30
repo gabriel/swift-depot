@@ -50,13 +50,18 @@ To pin the CLI with [mise](https://mise.jdx.dev/), add this entry to
 
 ```toml
 [tools]
-"github:gabriel/swift-depot" = "0.2.2"
+"github:gabriel/swift-depot" = "0.2.3"
 ```
 
 ### Upgrading
 
-See the [v0.2.2 release notes](https://github.com/gabriel/swift-depot/releases/tag/v0.2.2)
+See the [v0.2.3 release notes](https://github.com/gabriel/swift-depot/releases/tag/v0.2.3)
 for the archive checksum and full changelog.
+
+**Upgrading from v0.2.2** preserves cached graphs that use their normal
+lockfile. [Project Kit and local packages](#project-kit-and-local-packages)
+can also restore without a shared Xcode lockfile. Run once online before
+using the new lockfile layouts offline.
 
 **Upgrading from v0.2.1** keeps existing caches, private workspaces and
 fingerprints. Faster Swift compiler lookup and full content verification

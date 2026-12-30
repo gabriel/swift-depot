@@ -503,3 +503,6 @@ fn workspace_tracks_referenced_projects_shared_schemes_and_its_own_lockfile() {
     fs::write(&xml, "<Workspace>").unwrap();
     fail(&mut command(true, "App"), "parsing");
 }
+
+#[path = "restore/cache.rs"]
+mod cache;

@@ -323,6 +323,11 @@ fn inputs_invalidate_the_graph_and_corruption_is_not_a_hit() {
         "offline",
     );
     let root = fixture.root.path();
+    let scheme = root.join("App.xcodeproj/xcshareddata/xcschemes/App.xcscheme");
+    fs::create_dir_all(scheme.parent().unwrap()).unwrap();
+    fs::write(&scheme, "shared").unwrap();
+    fail(&mut fixture.xcode("two", true), "offline");
+    fs::remove_file(scheme).unwrap();
     fs::write(root.join("App.xcodeproj/project.pbxproj"), "modified").unwrap();
     fail(&mut fixture.xcode("two", true), "offline");
     assert_ne!(path, fixture.path("one"));
@@ -528,3 +533,7 @@ fn workspace_tracks_referenced_projects_shared_schemes_and_its_own_lockfile() {
 
 #[path = "restore/cache.rs"]
 mod cache;
+#[path = "restore/git.rs"]
+mod git;
+#[path = "restore/local.rs"]
+mod local;

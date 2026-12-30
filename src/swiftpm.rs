@@ -1,6 +1,7 @@
 //! Keep the SwiftPM workspace format and native resolver boundary in one place.
 //! The locked Git pins are sufficient to seed source checkouts. Only SwiftPM
 //! gets to evaluate manifests and supply verified binary artifact records.
+use crate::local::Packages;
 use crate::pins::{self, Pin};
 use crate::store::{key, run};
 use crate::timing::Timings;
@@ -23,7 +24,12 @@ pub enum Input {
         scheme: String,
     },
     /// Restore a standalone Package.swift with a sibling Package.resolved.
-    Package { directory: PathBuf },
+    Package {
+        directory: PathBuf,
+        /// Also track a local dependency relative to the package directory. Repeat for each path.
+        #[arg(long = "local-package", value_name = "PATH")]
+        local_packages: Vec<PathBuf>,
+    },
 }
 
 pub struct Graph {
@@ -31,30 +37,52 @@ pub struct Graph {
     pub pins: Vec<Pin>,
     manifest: (PathBuf, Vec<u8>),
     additional_inputs: Vec<String>,
+    local_paths: Vec<PathBuf>,
+    pub locals: Packages,
     resolved: (PathBuf, Vec<u8>),
 }
 
 // SwiftPM can prefer a sibling Package@swift-<version>.swift. Track every
 // candidate so SwiftPM still owns selection, including for future toolchains.
-fn additional_inputs(manifest: &Path, bytes: &[u8]) -> Result<Vec<String>> {
-    if manifest.ends_with("contents.xcworkspacedata") {
-        return workspace::inputs(manifest, bytes);
-    }
+pub fn variants(manifest: &Path) -> Result<Vec<String>> {
     let mut variants = Vec::new();
-    if manifest.ends_with("Package.swift") {
-        for entry in fs::read_dir(manifest.parent().unwrap())? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let lowercase = name.as_encoded_bytes().to_ascii_lowercase();
-            if lowercase.starts_with(b"package@swift-") && lowercase.ends_with(b".swift") {
-                let contents = fs::read(entry.path())
-                    .with_context(|| format!("reading {}", entry.path().display()))?;
-                variants.push(key(&[name.as_encoded_bytes(), &contents]));
-            }
+    for entry in fs::read_dir(manifest.parent().unwrap())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let lowercase = name.as_encoded_bytes().to_ascii_lowercase();
+        if lowercase.starts_with(b"package@swift-") && lowercase.ends_with(b".swift") {
+            let contents = fs::read(entry.path())
+                .with_context(|| format!("reading {}", entry.path().display()))?;
+            variants.push(key(&[name.as_encoded_bytes(), &contents]));
         }
-        variants.sort_unstable();
     }
+    variants.sort_unstable();
     Ok(variants)
+}
+
+fn additional_inputs(
+    manifest: &Path,
+    bytes: &[u8],
+    local_paths: &[PathBuf],
+) -> Result<(Vec<String>, Packages)> {
+    let mut locals = Packages::default();
+    let mut inputs = if manifest.ends_with("contents.xcworkspacedata") {
+        workspace::inputs(manifest, bytes, &mut locals)?
+    } else if manifest.ends_with("Package.swift") {
+        let mut inputs = variants(manifest)?;
+        for path in local_paths {
+            locals.add(manifest.parent().unwrap(), path)?;
+            inputs.push(key(&[b"local-path", path.as_os_str().as_encoded_bytes()]));
+        }
+        inputs
+    } else {
+        let mut inputs = vec![];
+        locals.project(manifest, bytes)?;
+        workspace::schemes(manifest.parent().unwrap(), &mut inputs)?;
+        inputs
+    };
+    locals.inputs(&mut inputs)?;
+    Ok((inputs, locals))
 }
 
 fn version(program: &str, flag: &str) -> Result<Vec<u8>> {
@@ -90,6 +118,29 @@ fn selected_xcode() -> Option<Vec<u8>> {
     Some(format!("Xcode {release}\nBuild version {build}\n").into_bytes())
 }
 
+// Native manifest evaluation can run Git in the project's own checkout,
+// too. A newly spawned fsmonitor daemon can inherit SwiftPM's pipes and
+// keep resolution waiting. Append the override to preserve caller settings.
+fn run_resolver(command: &mut Command) -> Result<()> {
+    let count = env::var("GIT_CONFIG_COUNT").unwrap_or_default();
+    let index = if count.is_empty() {
+        0
+    } else {
+        count.parse::<u32>().context("invalid GIT_CONFIG_COUNT")?
+    };
+    command
+        .env(
+            "GIT_CONFIG_COUNT",
+            index
+                .checked_add(1)
+                .context("invalid GIT_CONFIG_COUNT")?
+                .to_string(),
+        )
+        .env(format!("GIT_CONFIG_KEY_{index}"), "core.fsmonitor")
+        .env(format!("GIT_CONFIG_VALUE_{index}"), "false");
+    run(command)
+}
+
 impl Input {
     pub fn graph(&self, timing: &Timings) -> Result<Graph> {
         let (manifest, lockfile, scheme, version) = match self {
@@ -109,7 +160,7 @@ impl Input {
                     selected_xcode().map_or_else(|| version("xcodebuild", "-version"), Ok)
                 })?,
             ),
-            Self::Package { directory } => (
+            Self::Package { directory, .. } => (
                 directory.join("Package.swift"),
                 directory.join("Package.resolved"),
                 "",
@@ -134,10 +185,16 @@ impl Input {
         let bytes =
             fs::read(&manifest).with_context(|| format!("reading {}", manifest.display()))?;
         let pins = pins::parse(&resolved)?;
-        let additional_inputs = additional_inputs(&manifest, &bytes)?;
+        let mut local_paths = match self {
+            Self::Package { local_packages, .. } => local_packages.clone(),
+            Self::Xcode { .. } => vec![],
+        };
+        local_paths.sort_unstable();
+        local_paths.dedup();
+        let (additional_inputs, locals) = additional_inputs(&manifest, &bytes, &local_paths)?;
         let toolchains = env::var_os("TOOLCHAINS").unwrap_or_default();
         let mut inputs: Vec<&[u8]> = vec![
-            b"graph",
+            b"graph-v2",
             &bytes,
             &resolved,
             scheme.as_bytes(),
@@ -145,13 +202,15 @@ impl Input {
             env::consts::ARCH.as_bytes(),
             toolchains.as_encoded_bytes(),
         ];
-        // Keep existing graph IDs for projects without versioned manifests.
+        // Key changes to the on-disk checkout layout separately from old receipts.
         inputs.extend(additional_inputs.iter().map(String::as_bytes));
         Ok(Graph {
             id: key(&inputs),
             pins,
             manifest: (manifest, bytes),
             additional_inputs,
+            local_paths,
+            locals,
             resolved: (lockfile, resolved),
         })
     }
@@ -181,14 +240,16 @@ impl Input {
                 if env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
                     xcode.args(["-packageAuthorizationProvider", "netrc"]);
                 }
-                run(xcode.arg("-resolvePackageDependencies"))
+                run_resolver(xcode.arg("-resolvePackageDependencies"))
             }
-            Self::Package { directory } => run(Command::new("swift")
-                .args(["package", "--package-path"])
-                .arg(directory)
-                .arg("--scratch-path")
-                .arg(packages)
-                .args(["--force-resolved-versions", "resolve"])),
+            Self::Package { directory, .. } => run_resolver(
+                Command::new("swift")
+                    .args(["package", "--package-path"])
+                    .arg(directory)
+                    .arg("--scratch-path")
+                    .arg(packages)
+                    .args(["--force-resolved-versions", "resolve"]),
+            ),
         }
     }
 }
@@ -202,19 +263,35 @@ impl Graph {
                 file.display()
             );
         }
+        let (inputs, locals) =
+            additional_inputs(&self.manifest.0, &self.manifest.1, &self.local_paths)?;
         ensure!(
-            additional_inputs(&self.manifest.0, &self.manifest.1)? == self.additional_inputs,
-            "project, scheme or versioned manifest changed during restore"
+            inputs == self.additional_inputs && locals == self.locals,
+            "project, scheme or package manifest changed during restore"
         );
         Ok(())
     }
 
-    fn state(&self, artifacts: &[Value]) -> Value {
-        let dependencies: Vec<_> = self.pins.iter().map(Pin::dependency).collect();
-        json!({
+    fn state(&self, artifacts: &[Value], local_dependencies: &[usize]) -> Result<Value> {
+        let mut dependencies: Vec<_> = self.pins.iter().map(Pin::dependency).collect();
+        for &index in local_dependencies {
+            let dependency = self.locals.dependency(index)?;
+            let id = &dependency["packageRef"]["identity"];
+            ensure!(
+                !self.pins.iter().any(|pin| id == &pin.identity),
+                "local dependency shadows Git pin {id}"
+            );
+            dependencies.push(dependency);
+        }
+        dependencies.sort_by(|a, b| {
+            a["packageRef"]["identity"]
+                .as_str()
+                .cmp(&b["packageRef"]["identity"].as_str())
+        });
+        Ok(json!({
             "version": 7,
             "object": { "dependencies": dependencies, "artifacts": artifacts, "prebuilts": [] }
-        })
+        }))
     }
 
     // Apply the same checks before publishing a receipt and when replaying it.
@@ -237,21 +314,33 @@ impl Graph {
         Ok(())
     }
 
-    pub fn write_state(&self, staging: &Path, destination: &Path, records: &[Value]) -> Result<()> {
+    pub fn write_state(
+        &self,
+        staging: &Path,
+        destination: &Path,
+        records: &[Value],
+        local_dependencies: &[usize],
+    ) -> Result<()> {
         let mut artifacts = records.to_vec();
         for record in &mut artifacts {
+            if record["packageRef"]["kind"] != "remoteSourceControl" {
+                self.locals.expand_artifact(record)?;
+            }
+            if record["source"]["type"] == "local" {
+                continue;
+            }
             let path = Path::new(record["path"].as_str().context("missing artifact path")?);
             Self::check_artifact(staging, path)?;
             record["path"] = json!(destination.join(path));
         }
         fs::write(
             staging.join("workspace-state.json"),
-            serde_json::to_vec(&self.state(&artifacts))?,
+            serde_json::to_vec(&self.state(&artifacts, local_dependencies)?)?,
         )?;
         Ok(())
     }
 
-    pub fn read_state(&self, workspace: &Path) -> Result<Vec<Value>> {
+    pub fn read_state(&self, workspace: &Path) -> Result<(Vec<Value>, Vec<usize>)> {
         let state = workspace.join("workspace-state.json");
         ensure!(
             state.symlink_metadata()?.is_file(),
@@ -264,11 +353,34 @@ impl Graph {
                 .and_then(Value::as_array_mut)
                 .context("invalid SwiftPM artifacts")?,
         );
+        // Only accept exact, declared filesystem dependencies. Compare the
+        // entire reconstructed state so unknown records cannot hide a pin.
+        let mut local_dependencies = Vec::new();
+        for dependency in actual["object"]["dependencies"]
+            .as_array()
+            .context("missing SwiftPM dependencies")?
+        {
+            if dependency["state"]["name"] == "fileSystem" {
+                let index = self.locals.index(&dependency["packageRef"])?;
+                ensure!(
+                    !local_dependencies.contains(&index),
+                    "duplicate local dependency"
+                );
+                local_dependencies.push(index);
+            }
+        }
+        local_dependencies.sort_unstable();
         ensure!(
-            actual == self.state(&[]),
+            actual == self.state(&[], &local_dependencies)?,
             "SwiftPM workspace does not match the locked Git pins or supported v7 layout"
         );
         for record in &mut artifacts {
+            if record["packageRef"]["kind"] != "remoteSourceControl" {
+                self.locals.normalize_artifact(record)?;
+                if record["source"]["type"] == "local" {
+                    continue;
+                }
+            }
             let path = Path::new(record["path"].as_str().context("missing artifact path")?);
             let checksum = record["source"]["checksum"].as_str().unwrap_or_default();
             ensure!(
@@ -297,7 +409,7 @@ impl Graph {
             Self::check_artifact(workspace, relative)?;
             record["path"] = json!(relative);
         }
-        Ok(artifacts)
+        Ok((artifacts, local_dependencies))
     }
 }
 
@@ -322,6 +434,8 @@ fn versioned_manifests_are_rechecked_during_restore() {
         pins: vec![],
         manifest: (file, vec![]),
         additional_inputs: vec![],
+        local_paths: vec![],
+        locals: Packages::default(),
         resolved: (lock, vec![]),
     };
     fs::write(root.path().join("README.swift"), "").unwrap();

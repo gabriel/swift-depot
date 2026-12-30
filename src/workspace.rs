@@ -1,6 +1,7 @@
 //! Resolve Xcode workspace references without putting checkout-specific
 //! absolute paths into the graph. The XML itself already identifies each
 //! project's location and order.
+use crate::local::Packages;
 use crate::store::key;
 use anyhow::{Context, Result, bail, ensure};
 use roxmltree::{Document, Node};
@@ -12,7 +13,7 @@ pub fn is_workspace(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xcworkspace"))
 }
 
-fn schemes(container: &Path, inputs: &mut Vec<String>) -> Result<()> {
+pub fn schemes(container: &Path, inputs: &mut Vec<String>) -> Result<()> {
     let directory = container.join("xcshareddata/xcschemes");
     if !directory.try_exists()? {
         return Ok(());
@@ -51,7 +52,13 @@ fn location(location: &str, container: &Path, group: &Path) -> Result<PathBuf> {
     }
 }
 
-fn projects(node: Node, container: &Path, group: &Path, inputs: &mut Vec<String>) -> Result<()> {
+fn projects(
+    node: Node,
+    container: &Path,
+    group: &Path,
+    inputs: &mut Vec<String>,
+    locals: &mut Packages,
+) -> Result<()> {
     for child in node.children().filter(Node::is_element) {
         match child.tag_name().name() {
             "Group" => {
@@ -60,7 +67,7 @@ fn projects(node: Node, container: &Path, group: &Path, inputs: &mut Vec<String>
                     container,
                     group,
                 )?;
-                projects(child, container, &base, inputs)?;
+                projects(child, container, &base, inputs, locals)?;
             }
             "FileRef" => {
                 let path = location(
@@ -78,6 +85,7 @@ fn projects(node: Node, container: &Path, group: &Path, inputs: &mut Vec<String>
                     let bytes =
                         fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
                     inputs.push(key(&[b"project", &bytes]));
+                    locals.project(&file, &bytes)?;
                     schemes(&path, inputs)?;
                 } else {
                     ensure!(
@@ -95,7 +103,7 @@ fn projects(node: Node, container: &Path, group: &Path, inputs: &mut Vec<String>
     Ok(())
 }
 
-pub fn inputs(file: &Path, xml: &[u8]) -> Result<Vec<String>> {
+pub fn inputs(file: &Path, xml: &[u8], locals: &mut Packages) -> Result<Vec<String>> {
     let workspace = file.parent().unwrap();
     let container = workspace.parent().context("missing workspace parent")?;
     let doc = Document::parse(std::str::from_utf8(xml)?)
@@ -106,7 +114,7 @@ pub fn inputs(file: &Path, xml: &[u8]) -> Result<Vec<String>> {
         "expected an Xcode Workspace"
     );
     let mut inputs = vec![String::from("xcworkspace-v1")];
-    projects(root, container, container, &mut inputs)?;
+    projects(root, container, container, &mut inputs, locals)?;
     ensure!(inputs.len() > 1, "workspace contains no Xcode projects");
     inputs.push(String::from("workspace-schemes"));
     schemes(workspace, &mut inputs)?;

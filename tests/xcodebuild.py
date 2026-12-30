@@ -3,12 +3,18 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 if sys.argv[1:] == ["-version"]:
     print(os.getenv("FIXTURE_XCODE", "Xcode 27"))
     sys.exit(0)
 
+if "FIXTURE_GIT_CONFIG" in os.environ:
+    def config(key):
+        return subprocess.check_output(["git", "config", "--get", key], text=True).strip()
+    if config("core.fsmonitor") != "false" or config("fixture.preserved") != "true":
+        sys.exit("Unexpected resolver Git settings")
 if "FIXTURE_WORKSPACE" in os.environ:
     if "-project" in sys.argv or "-workspace" not in sys.argv or sys.argv[sys.argv.index("-workspace") + 1] != os.environ["FIXTURE_WORKSPACE"]:
         sys.exit("Expected -workspace instead of -project")
@@ -32,6 +38,33 @@ state["object"]["artifacts"] = [{
     "targetName": "Kit",
 }]
 failure = os.getenv("FIXTURE_FAILURE")
+if "FIXTURE_LOCAL" in os.environ:
+    local = Path(sys.argv[sys.argv.index("-project") + 1]).resolve().parent / "Helper"
+    owner = {"kind": "fileSystem", "name": "Helper", "identity": "helper", "location": str(local)}
+    state["object"]["dependencies"].insert(0, {
+        "packageRef": owner,
+        "basedOn": None,
+        "subpath": "helper",
+        "state": {"name": "fileSystem", "path": str(local)},
+    })
+    # A local package can own both a downloaded archive and a built framework.
+    state["object"]["artifacts"][0]["packageRef"] = owner
+    framework = local / ".build" / "Local.xcframework"
+    if failure == "local-escape":
+        framework = binary
+    elif failure == "local-traversal":
+        framework = framework / ".." / framework.name
+    elif failure == "local-owner":
+        owner["location"] = str(root)
+    elif failure == "local-state":
+        state["object"]["dependencies"][0]["state"]["path"] = str(root)
+    elif failure == "local-manifest":
+        (local / "Package.swift").write_text("changed")
+    state["object"]["artifacts"].append({
+        "kind": {"xcframework": {}}, "targetName": "Local",
+        "source": {"type": "local"}, "path": str(framework),
+        "packageRef": dict(owner, kind="root"),
+    })
 if failure == "project":
     Path("App.xcodeproj/project.pbxproj").write_text("changed during resolution")
 elif failure == "revision":

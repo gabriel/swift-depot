@@ -20,7 +20,8 @@ you reuse dependencies across builds. [See the measurements](#performance)
 before adding it to a one-off job.
 
 [Install](#install) · [Xcode](#xcode-project) · [Workspaces](#xcode-workspace) ·
-[SwiftPM](#standalone-swift-package) · [Profiling](#profile-a-restore) ·
+[SwiftPM](#standalone-swift-package) · [Local packages](#local-packages-and-frameworks) ·
+[Profiling](#profile-a-restore) ·
 [Cache maintenance](#inspect-and-prune-the-cache)
 
 ## Install
@@ -35,12 +36,18 @@ To pin the CLI with [mise](https://mise.jdx.dev/), add this entry to
 
 ```toml
 [tools]
-"github:gabriel/swift-depot" = "0.1.0"
+"github:gabriel/swift-depot" = "0.2.0"
 ```
 
-The examples assume mise is active in the shell. Workspace support, cache
-commands, `--json-stats` and versioned manifest tracking are newer than
-v0.1.0. [Build from source](#development) to use them today.
+The examples assume mise is active in the shell. See the
+[v0.2.0 release notes](https://github.com/gabriel/swift-depot/releases/tag/v0.2.0)
+for the archive checksum and full changelog.
+
+**Upgrading from v0.1.0** requires one online restore per graph. The new
+checkout layout disables Git's filesystem monitor inside managed copies.
+Source keys, graph IDs and fingerprints change. Existing private directories
+and old cache entries stay in place. Use [cache maintenance](#inspect-and-prune-the-cache)
+to retire old receipts when you have finished migrating.
 
 ## Use it
 
@@ -81,8 +88,9 @@ xcodebuild -workspace Suite.xcworkspace -scheme App \
 The graph includes `contents.xcworkspacedata`, each referenced
 `project.pbxproj`, the scheme name and shared `.xcscheme` files in the
 workspace and its projects. Changes to any of these select a new graph.
-Use shared schemes. User-specific schemes, nested workspaces and local
-package references fall outside this model.
+Use shared schemes. Nested workspaces, user-specific schemes and loose
+package references in workspace XML require native resolution. Local
+packages declared inside the referenced projects are supported.
 
 ### Standalone Swift package
 
@@ -99,6 +107,28 @@ For all restores, put `--offline` before the subcommand to forbid Git
 fetches and native resolution during restore. It still checks the toolchain
 and verifies files. The subsequent build has its own network behavior.
 Use `--jobs N` to limit concurrent installs (default 6, range 1–32).
+
+### Local packages and frameworks
+
+SwiftDepot reads relative `XCLocalSwiftPackageReference` entries in Xcode
+projects automatically. For standalone SwiftPM, list each local dependency
+relative to the package directory, including transitive local dependencies.
+For example, if `App/Package.swift` depends on `../Shared`, run
+
+```sh
+swiftdepot --cache "$HOME/Library/Caches/swiftdepot" \
+  --scratch "$PWD/.build/swiftdepot" package App --local-package ../Shared
+```
+
+Repeat `--local-package` for additional paths. This lets offline restores
+reconstruct SwiftPM's local paths without running package manifests. Use
+`--local-package .` for a binary target owned by the standalone root.
+
+Prepare locally built XCFrameworks in each checkout before restoring.
+SwiftDepot reads them in place and includes their contents in the fingerprint.
+A rebuild can change the fingerprint while the graph stays the same. Local
+package sources and frameworks remain under your control. Only downloaded
+artifacts and pinned Git sources go into the shared store.
 
 ## Architecture
 
@@ -119,9 +149,9 @@ Package.resolved + project or manifest + toolchain
 
 1. **Identify the graph.** SwiftDepot hashes the lockfile bytes, project
    file or root manifest, scheme where applicable, toolchain version,
-   `TOOLCHAINS` and host architecture. For standalone packages it includes
-   each `Package@swift-*.swift` filename and its contents. A graph change
-   selects another directory under the same scratch root.
+   `TOOLCHAINS` and host architecture. It also tracks shared Xcode schemes,
+   declared local manifests and each `Package@swift-*.swift` variant. A graph
+   change selects another directory under the same scratch root.
 2. **Restore sources.** Workers fetch missing HTTPS Git pins in parallel,
    one commit deep. A source entry is keyed by URL and revision, so changing
    one dependency can reuse the others. Each private copy is verified.
@@ -133,8 +163,8 @@ Package.resolved + project or manifest + toolchain
    Per-entry locks and atomic publication coordinate simultaneous restores.
 4. **Reuse verified contents.** A fresh worktree gets private copies, using
    copy-on-write clones on APFS where available. SwiftDepot checks the
-   contents and rewrites artifact paths for the destination. An existing
-   workspace is verified in place against its receipt. Both paths skip
+   contents and rewrites artifact and local package paths for the destination.
+   An existing workspace is verified in place against its receipt. Both paths skip
    native resolution when the required cache data is present.
 
 ## Performance
@@ -238,8 +268,12 @@ can share storage, so physical space recovered may be smaller.
   package manifests. Avoid sharing a writable cache across trust boundaries.
 - SwiftDepot supports v2 and v3 lockfiles with HTTPS Git pins and SwiftPM's
   v7 workspace layout. Use native resolution for registries, mirrors,
-  submodules and packages requiring full Git history. Changes to the
-  workspace format may require a SwiftDepot update.
+  configured submodules and packages requiring full Git history. Gitlinks
+  without a `.gitmodules` file remain empty. Changes to the SwiftPM workspace
+  format may require a SwiftDepot update.
+- Local inputs need distinct directory names and the same relative layout in
+  each checkout. SwiftDepot tracks their manifests. Track ordinary source
+  files, environment variables and custom inputs in your own build key.
 - An offline miss means the required data is unavailable. Retry online
   with the same inputs and cache. If a digest differs, inspect the reported
   path and save any edits before moving it aside and retrying.
@@ -260,8 +294,9 @@ mise exec -- scripts/package.sh
 ```
 
 Run `python3 tests/xcframework.py target/release/swiftdepot` on Apple Silicon
-to build and run a two-project Xcode workspace with a real binary dependency.
-The test generates its own archive and Git repository. CI runs it with the
+to build and run an Xcode workspace with a remote binary dependency and a
+SwiftPM client with a local one. The test generates its own archive and Git
+repositories. CI runs it with the
 packaged CLI on the oldest and newest installed Xcodes with Swift 6.3 or
 newer. The Rust suite also exercises SwiftPM compilation and simulated Xcode
 failures. Matching version tags publish the tested archive and checksums.

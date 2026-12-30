@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a real remote binary target from an isolated SwiftPM download cache."""
+"""Build remote and locally supplied binary targets in isolated workspaces."""
 
 import argparse
 import hashlib
@@ -173,6 +173,60 @@ let package = Package(name: "BinaryKit",
     (framework / "Info.plist").write_text("edited")
     run(*cli, "--scratch", "second", "--offline", *selector, failure="content changed")
     print("Detected edited binary artifact")
+
+    # A locally built XCFramework stays in its project. Move the client to
+    # change SwiftPM's root identity and ensure no old absolute path survives.
+    repo.mkdir()
+    run("git", "init", "-q", "--template=", cwd=repo)
+    (repo / "Sources/Core").mkdir(parents=True)
+    (repo / "Sources/Core/Core.swift").write_text("public let increment = 1\n")
+    (repo / "Package.swift").write_text("""// swift-tools-version: 6.3
+import PackageDescription
+let package = Package(name: "BinaryKit",
+    products: [.library(name: "Core", targets: ["Core"])], targets: [.target(name: "Core")])
+""")
+    run("git", "add", ".", cwd=repo)
+    run("git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "commit", "-qm", "local fixture", cwd=repo)
+    run("git", "tag", "2.0.0", cwd=repo)
+    app = root / "App"
+    (app / "Sources/LocalClient").mkdir(parents=True)
+    (app / "Sources/LocalClient/main.swift").write_text("import Answer\nimport Core\nprint(Int(answer()) + increment)\n")
+    (app / "Answer.xcframework").symlink_to("../Answer.xcframework")
+    (app / "Package.swift").write_text(f"""// swift-tools-version: 6.3
+import PackageDescription
+let package = Package(name: "App", platforms: [.macOS(.v15)],
+    dependencies: [.package(url: "{URL}", exact: "2.0.0")],
+    targets: [
+        .binaryTarget(name: "Answer", path: "Answer.xcframework"),
+        .executableTarget(name: "LocalClient", dependencies: [
+            "Answer", .product(name: "Core", package: "BinaryKit")
+        ])
+    ])
+""")
+    run("swift", "package", "--package-path", app, "--scratch-path", "native", "resolve")
+    original = (app / "Package.resolved").read_bytes()
+    cold = json.loads(run(*cli, "--scratch", "local", "package", app, "--local-package", "."))
+    moved = app.rename(root / "Moved")
+    shutil.rmtree(repo)
+    replay = [*cli, "--scratch", "moved", "--offline", "package", moved, "--local-package", "."]
+    warm = json.loads(run(*replay))
+    packages = Path(warm["packages_path"])
+    state = json.loads((packages / "workspace-state.json").read_text())
+    (local,) = state["object"]["artifacts"]
+    if (
+        local["source"]["type"] != "local"
+        or Path(local["path"]) != moved / "Answer.xcframework"
+        or cold["fingerprint"] != warm["fingerprint"]
+        or any((packages / "artifacts").rglob("*.xcframework"))
+    ):
+        raise SystemExit("Expected the local XCFramework in the current checkout")
+    run("swift", "build", "--package-path", moved, "--scratch-path", packages, "--force-resolved-versions")
+    if (run(packages / "debug/LocalClient") != "43"
+            or (moved / "Package.resolved").read_bytes() != original
+            or json.loads(run(*replay))["fingerprint"] != warm["fingerprint"]):
+        raise SystemExit("The local binary client or its workspace changed unexpectedly")
+    print("Built and ran LocalClient after relocating its local XCFramework")
 
 
 if __name__ == "__main__":

@@ -46,6 +46,8 @@ struct GraphInfo {
     logical_bytes: u64,
     source_digests: Vec<String>,
     artifact_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prebuilt_hash: Option<String>,
     missing_sources: Vec<String>,
     missing_artifacts: bool,
     selected: bool,
@@ -179,7 +181,7 @@ impl Inventory {
         for (id, path) in entries(&cache.join("graphs"), true)? {
             let receipt = Receipt::load(&path)?.context("graph disappeared during inspection")?;
             ensure!(
-                valid_id(&receipt.artifact_hash)
+                receipt.binary_trees().all(|(_, hash)| valid_id(hash))
                     && receipt.sources.iter().all(|hash| valid_id(hash)),
                 "invalid graph receipt {}",
                 path.display()
@@ -198,16 +200,22 @@ impl Inventory {
                     missing.push(digest.clone());
                 }
             }
-            let artifact = artifact_refs.get_mut(&receipt.artifact_hash);
-            let missing_artifacts = artifact.is_none();
-            if let Some(ids) = artifact {
-                ids.push(id.clone());
+            let mut missing_artifacts = false;
+            for (_, hash) in receipt.binary_trees() {
+                if let Some(ids) = artifact_refs.get_mut(hash) {
+                    if ids.last() != Some(&id) {
+                        ids.push(id.clone());
+                    }
+                } else {
+                    missing_artifacts = true;
+                }
             }
             graphs.push(GraphInfo {
                 graph_id: id,
                 logical_bytes: bytes,
                 source_digests: receipt.sources,
                 artifact_hash: receipt.artifact_hash,
+                prebuilt_hash: receipt.prebuilts.map(|tree| tree.hash),
                 missing_sources: missing,
                 missing_artifacts,
                 selected: forget,

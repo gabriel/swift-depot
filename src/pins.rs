@@ -85,6 +85,10 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Pin>> {
 }
 
 impl Pin {
+    pub fn version(&self) -> Option<&str> {
+        self.state.version.as_deref()
+    }
+
     pub fn name(&self) -> &str {
         let name = self.location.rsplit('/').next().unwrap();
         name.strip_suffix(".git").unwrap_or(name)

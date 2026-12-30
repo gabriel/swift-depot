@@ -537,3 +537,5 @@ mod cache;
 mod git;
 #[path = "restore/local.rs"]
 mod local;
+#[path = "restore/prebuilt.rs"]
+mod prebuilt;

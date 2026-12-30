@@ -3,6 +3,7 @@
 //! gets to evaluate manifests and supply verified binary artifact records.
 use crate::local::Packages;
 use crate::pins::{self, Pin};
+use crate::prebuilt::Prebuilt;
 use crate::store::{key, run};
 use crate::timing::Timings;
 use crate::workspace;
@@ -30,6 +31,12 @@ pub enum Input {
         #[arg(long = "local-package", value_name = "PATH")]
         local_packages: Vec<PathBuf>,
     },
+}
+
+pub struct Records {
+    pub artifacts: Vec<Value>,
+    pub local_dependencies: Vec<usize>,
+    pub prebuilts: Vec<Prebuilt>,
 }
 
 pub struct Graph {
@@ -272,7 +279,12 @@ impl Graph {
         Ok(())
     }
 
-    fn state(&self, artifacts: &[Value], local_dependencies: &[usize]) -> Result<Value> {
+    fn state(
+        &self,
+        artifacts: &[Value],
+        local_dependencies: &[usize],
+        prebuilts: &[Prebuilt],
+    ) -> Result<Value> {
         let mut dependencies: Vec<_> = self.pins.iter().map(Pin::dependency).collect();
         for &index in local_dependencies {
             let dependency = self.locals.dependency(index)?;
@@ -290,7 +302,7 @@ impl Graph {
         });
         Ok(json!({
             "version": 7,
-            "object": { "dependencies": dependencies, "artifacts": artifacts, "prebuilts": [] }
+            "object": { "dependencies": dependencies, "artifacts": artifacts, "prebuilts": prebuilts }
         }))
     }
 
@@ -320,7 +332,12 @@ impl Graph {
         destination: &Path,
         records: &[Value],
         local_dependencies: &[usize],
+        prebuilts: &[Prebuilt],
     ) -> Result<()> {
+        let mut prebuilts = prebuilts.to_vec();
+        for prebuilt in &mut prebuilts {
+            prebuilt.expand(staging, destination, &self.pins)?;
+        }
         let mut artifacts = records.to_vec();
         for record in &mut artifacts {
             if record["packageRef"]["kind"] != "remoteSourceControl" {
@@ -335,12 +352,12 @@ impl Graph {
         }
         fs::write(
             staging.join("workspace-state.json"),
-            serde_json::to_vec(&self.state(&artifacts, local_dependencies)?)?,
+            serde_json::to_vec(&self.state(&artifacts, local_dependencies, &prebuilts)?)?,
         )?;
         Ok(())
     }
 
-    pub fn read_state(&self, workspace: &Path) -> Result<(Vec<Value>, Vec<usize>)> {
+    pub fn read_state(&self, workspace: &Path) -> Result<Records> {
         let state = workspace.join("workspace-state.json");
         ensure!(
             state.symlink_metadata()?.is_file(),
@@ -353,6 +370,16 @@ impl Graph {
                 .and_then(Value::as_array_mut)
                 .context("invalid SwiftPM artifacts")?,
         );
+        let mut prebuilts: Vec<Prebuilt> = serde_json::from_value(std::mem::replace(
+            actual
+                .pointer_mut("/object/prebuilts")
+                .context("missing SwiftPM prebuilts")?,
+            json!([]),
+        ))
+        .context("unsupported SwiftPM prebuilt record")?;
+        for prebuilt in &mut prebuilts {
+            prebuilt.normalize(workspace, &self.pins)?;
+        }
         // Only accept exact, declared filesystem dependencies. Compare the
         // entire reconstructed state so unknown records cannot hide a pin.
         let mut local_dependencies = Vec::new();
@@ -371,7 +398,7 @@ impl Graph {
         }
         local_dependencies.sort_unstable();
         ensure!(
-            actual == self.state(&[], &local_dependencies)?,
+            actual == self.state(&[], &local_dependencies, &[])?,
             "SwiftPM workspace does not match the locked Git pins or supported v7 layout"
         );
         for record in &mut artifacts {
@@ -409,7 +436,11 @@ impl Graph {
             Self::check_artifact(workspace, relative)?;
             record["path"] = json!(relative);
         }
-        Ok((artifacts, local_dependencies))
+        Ok(Records {
+            artifacts,
+            local_dependencies,
+            prebuilts,
+        })
     }
 }
 

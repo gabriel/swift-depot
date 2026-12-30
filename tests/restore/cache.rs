@@ -134,3 +134,57 @@ fn prune_refuses_busy_or_damaged_entries_before_deleting_anything() {
     assert!(unknown.join("mine").is_file());
     assert!(workspace.join("checkouts/Kit/Package.swift").is_file());
 }
+
+#[test]
+fn prebuilts_participate_in_inspection_recovery_and_shared_pruning() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let restore = |scratch| report(fixture.xcode(scratch, false).env("FIXTURE_PREBUILT", "one"));
+    let a = restore("a");
+    let graph = &fixture.inventory(&["inspect"])["graphs"][0];
+    let hash = graph["prebuilt_hash"].as_str().unwrap();
+    assert_ne!(graph["artifact_hash"], hash);
+    let path = root.join("cache/artifacts").join(hash);
+    fs::remove_dir_all(&path).unwrap();
+    assert_eq!(
+        fixture.inventory(&["inspect"])["graphs"][0]["missing_artifacts"],
+        true
+    );
+    fail(&mut fixture.xcode("b", true), "missing binary artifacts");
+    fail(
+        fixture.xcode("b", false).env("FIXTURE_PREBUILT", "changed"),
+        "disagree with validated graph",
+    );
+    assert_eq!(a["fingerprint"], restore("b")["fingerprint"]);
+    assert!(path.is_dir());
+    fs::write(root.join("App.xcodeproj/project.pbxproj"), "second project").unwrap();
+    let b = restore("c");
+    let shared = fixture.inventory(&["inspect"]);
+    assert_eq!(shared["artifacts"].as_array().unwrap().len(), 2);
+    for tree in shared["artifacts"].as_array().unwrap() {
+        assert_eq!(tree["graph_ids"].as_array().unwrap().len(), 2);
+    }
+    fixture.inventory(&[
+        "prune",
+        "--graph",
+        a["graph_id"].as_str().unwrap(),
+        "--apply",
+    ]);
+    assert!(path.is_dir());
+    assert_eq!(
+        report(&mut fixture.xcode("d", true))["fingerprint"],
+        b["fingerprint"]
+    );
+    fs::write(path.join("extra"), "corrupt").unwrap();
+    fail(&mut fixture.xcode("e", true), "content changed");
+    let prune = [
+        "prune",
+        "--graph",
+        b["graph_id"].as_str().unwrap(),
+        "--apply",
+    ];
+    fail(&mut fixture.cache(&prune), "content changed");
+    fs::remove_file(path.join("extra")).unwrap();
+    fixture.inventory(&prune);
+    assert!(!path.exists());
+}

@@ -130,6 +130,18 @@ A rebuild can change the fingerprint while the graph stays the same. Local
 package sources and frameworks remain under your control. Only downloaded
 artifacts and pinned Git sources go into the shared store.
 
+### SwiftPM prebuilts on the development branch
+
+Some toolchains download a compiled library such as SwiftSyntax MacroSupport
+during native resolution. **v0.2.0 rejects these workspace records.** Use
+native resolution for an affected graph when using that release.
+
+The development build supports SwiftPM v7 prebuilts attached to versioned Git
+pins. It caches the prebuilt tree separately from binary targets, checks its
+contents and rewrites the library and checkout paths during restore. Existing
+graphs without prebuilts keep their v0.2.0 fingerprints. Once a cache contains
+prebuilt receipts, use the newer client for inspection and pruning.
+
 ## Architecture
 
 ```text

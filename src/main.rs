@@ -1,6 +1,7 @@
 mod cache;
 mod local;
 mod pins;
+mod prebuilt;
 mod store;
 mod swiftpm;
 mod timing;
@@ -8,6 +9,7 @@ mod workspace;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use prebuilt::Prebuilt;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -89,15 +91,38 @@ enum CacheStatus {
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+struct PrebuiltTree {
+    records: Vec<Prebuilt>,
+    hash: String,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct Receipt {
     sources: Vec<String>,
     artifacts: Vec<Value>,
     artifact_hash: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     local_dependencies: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prebuilts: Option<PrebuiltTree>,
 }
 
 impl Receipt {
+    fn prebuilt_records(&self) -> &[Prebuilt] {
+        self.prebuilts.as_ref().map_or(&[], |tree| &tree.records)
+    }
+
+    // The two workspace directories are distinct trees in the same
+    // content-addressed store. Never hold two object locks at once.
+    fn binary_trees(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        std::iter::once(("artifacts", self.artifact_hash.as_str())).chain(
+            self.prebuilts
+                .iter()
+                .map(|tree| ("prebuilts", tree.hash.as_str())),
+        )
+    }
+
     fn report(
         &self,
         graph: &Graph,
@@ -155,40 +180,55 @@ impl Receipt {
             dir.symlink_metadata()?.is_dir() && dir.join("checkouts").symlink_metadata()?.is_dir(),
             "expected private package directories"
         );
-        let (artifacts, local_dependencies) = graph.read_state(dir)?;
+        let state = graph.read_state(dir)?;
         ensure!(
-            artifacts == self.artifacts && local_dependencies == self.local_dependencies,
-            "artifact records or local dependencies changed"
+            state.artifacts == self.artifacts
+                && state.local_dependencies == self.local_dependencies
+                && state.prebuilts == self.prebuilt_records(),
+            "artifact records, prebuilts or local dependencies changed"
         );
         let (sources, artifacts) = rayon::join(
             || self.verify_sources(graph, dir, timing),
-            || timing.verify(&dir.join("artifacts"), &self.artifact_hash),
+            || {
+                self.binary_trees()
+                    .try_for_each(|(name, hash)| timing.verify(&dir.join(name), hash))
+            },
         );
         sources?;
         artifacts
     }
 
-    fn artifact_store(&self, cache: &Path) -> Result<PathBuf> {
+    fn artifact_store(cache: &Path, hash: &str) -> Result<PathBuf> {
         ensure!(
-            self.artifact_hash.len() == 64
-                && self.artifact_hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid artifact hash"
         );
-        Ok(cache.join("artifacts").join(&self.artifact_hash))
+        Ok(cache.join("artifacts").join(hash))
+    }
+
+    fn missing_binaries(&self, cache: &Path) -> Result<bool> {
+        for (_, hash) in self.binary_trees() {
+            if !Self::artifact_store(cache, hash)?.try_exists()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn publish(&self, cache: &Path, dir: &Path, path: &Path, timing: &Timings) -> Result<()> {
         let objects = cache.join("artifacts");
-        let object = self.artifact_store(cache)?;
-        let _lock = timing.lock(&object.with_extension("lock"))?;
-        if !object.try_exists()? {
-            let staging = tempfile::tempdir_in(&objects)?;
-            let tree = staging.path().join("tree");
-            timing.copy_tree(&dir.join("artifacts"), &tree)?;
-            timing.verify(&tree, &self.artifact_hash)?;
-            fs::rename(tree, object)?;
-        } else {
-            timing.verify(&object, &self.artifact_hash)?;
+        for (name, hash) in self.binary_trees() {
+            let object = Self::artifact_store(cache, hash)?;
+            let _lock = timing.lock(&object.with_extension("lock"))?;
+            if !object.try_exists()? {
+                let staging = tempfile::tempdir_in(&objects)?;
+                let tree = staging.path().join("tree");
+                timing.copy_tree(&dir.join(name), &tree)?;
+                timing.verify(&tree, hash)?;
+                fs::rename(tree, object)?;
+            } else {
+                timing.verify(&object, hash)?;
+            }
         }
         if !path.try_exists()? {
             let temp = tempfile::NamedTempFile::new_in(cache)?;
@@ -245,7 +285,7 @@ impl Args {
             let Some(receipt) = cached else {
                 return Ok(true);
             };
-            Ok(!existing && !receipt.artifact_store(&self.cache)?.try_exists()?)
+            Ok(!existing && receipt.missing_binaries(&self.cache)?)
         };
         let writer = if needs_resolution(cached.as_ref())? {
             if self.offline {
@@ -312,28 +352,37 @@ impl Args {
                     sources == receipt.sources,
                     "source cache disagrees with validated graph"
                 );
-                let object = receipt.artifact_store(&self.cache)?;
-                timing.copy_tree(&object, &artifacts)?;
-                timing
-                    .verify(&artifacts, &receipt.artifact_hash)
-                    .with_context(|| {
+                for (name, hash) in receipt.binary_trees() {
+                    let object = Receipt::artifact_store(&self.cache, hash)?;
+                    let tree = dir.join(name);
+                    timing.copy_tree(&object, &tree)?;
+                    timing.verify(&tree, hash).with_context(|| {
                         format!("invalid artifact cache entry {}", object.display())
                     })?;
+                }
                 eprintln!("swiftdepot: restored validated graph");
                 receipt
             }
             previous => {
                 eprintln!("swiftdepot: validating graph with the native resolver");
                 fs::create_dir(&artifacts)?;
-                graph.write_state(dir, dir, &[], &[])?;
+                graph.write_state(dir, dir, &[], &[], &[])?;
                 stats.native_resolution = true;
                 timing.native_resolution.measure(|| input.resolve(dir))?;
                 graph.unchanged()?;
-                let (records, local_dependencies) = graph.read_state(dir)?;
+                let state = graph.read_state(dir)?;
                 let resolved = Receipt {
                     sources,
-                    artifacts: records,
-                    local_dependencies,
+                    artifacts: state.artifacts,
+                    local_dependencies: state.local_dependencies,
+                    prebuilts: if state.prebuilts.is_empty() {
+                        None
+                    } else {
+                        Some(PrebuiltTree {
+                            records: state.prebuilts,
+                            hash: timing.digest(&dir.join("prebuilts"))?,
+                        })
+                    },
                     artifact_hash: timing.digest(&artifacts)?,
                 };
                 if let Some(previous) = previous {
@@ -357,6 +406,7 @@ impl Args {
                 &destination,
                 &receipt.artifacts,
                 &receipt.local_dependencies,
+                receipt.prebuilt_records(),
             )?;
         }
         let report = receipt.report(graph, destination.clone(), timing)?;

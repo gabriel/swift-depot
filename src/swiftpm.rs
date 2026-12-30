@@ -27,7 +27,28 @@ pub struct Graph {
     pub id: String,
     pub pins: Vec<Pin>,
     manifest: (PathBuf, Vec<u8>),
+    variants: Vec<String>,
     resolved: (PathBuf, Vec<u8>),
+}
+
+// SwiftPM can prefer a sibling Package@swift-<version>.swift. Track every
+// candidate so SwiftPM still owns selection, including for future toolchains.
+fn manifest_variants(manifest: &Path) -> Result<Vec<String>> {
+    let mut variants = Vec::new();
+    if manifest.ends_with("Package.swift") {
+        for entry in fs::read_dir(manifest.parent().unwrap())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let lowercase = name.as_encoded_bytes().to_ascii_lowercase();
+            if lowercase.starts_with(b"package@swift-") && lowercase.ends_with(b".swift") {
+                let contents = fs::read(entry.path())
+                    .with_context(|| format!("reading {}", entry.path().display()))?;
+                variants.push(key(&[name.as_encoded_bytes(), &contents]));
+            }
+        }
+        variants.sort_unstable();
+    }
+    Ok(variants)
 }
 
 fn version(program: &str, flag: &str) -> Result<Vec<u8>> {
@@ -97,21 +118,24 @@ impl Input {
         let bytes =
             fs::read(&manifest).with_context(|| format!("reading {}", manifest.display()))?;
         let pins = pins::parse(&resolved)?;
-        let id = key(&[
+        let variants = manifest_variants(&manifest)?;
+        let toolchains = env::var_os("TOOLCHAINS").unwrap_or_default();
+        let mut inputs: Vec<&[u8]> = vec![
             b"graph",
             &bytes,
             &resolved,
             scheme.as_bytes(),
             &version,
             env::consts::ARCH.as_bytes(),
-            env::var_os("TOOLCHAINS")
-                .unwrap_or_default()
-                .as_encoded_bytes(),
-        ]);
+            toolchains.as_encoded_bytes(),
+        ];
+        // Keep existing graph IDs for projects without versioned manifests.
+        inputs.extend(variants.iter().map(String::as_bytes));
         Ok(Graph {
-            id,
+            id: key(&inputs),
             pins,
             manifest: (manifest, bytes),
+            variants,
             resolved: (lockfile, resolved),
         })
     }
@@ -158,6 +182,10 @@ impl Graph {
                 file.display()
             );
         }
+        ensure!(
+            manifest_variants(&self.manifest.0)? == self.variants,
+            "versioned Swift manifests changed during restore"
+        );
         Ok(())
     }
 
@@ -169,22 +197,31 @@ impl Graph {
         })
     }
 
+    // Apply the same checks before publishing a receipt and when replaying it.
+    fn check_artifact(workspace: &Path, relative: &Path) -> Result<()> {
+        ensure!(
+            relative.starts_with("artifacts")
+                && relative
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_))),
+            "invalid relative artifact path: {}",
+            relative.display()
+        );
+        let path = workspace.join(relative);
+        ensure!(
+            path.canonicalize()
+                .with_context(|| format!("checking artifact {}", path.display()))?
+                .starts_with(workspace.join("artifacts")),
+            "artifact outside private workspace"
+        );
+        Ok(())
+    }
+
     pub fn write_state(&self, staging: &Path, destination: &Path, records: &[Value]) -> Result<()> {
         let mut artifacts = records.to_vec();
         for record in &mut artifacts {
             let path = Path::new(record["path"].as_str().context("missing artifact path")?);
-            ensure!(
-                path.starts_with("artifacts")
-                    && path.components().all(|c| matches!(c, Component::Normal(_))),
-                "invalid cached artifact path"
-            );
-            ensure!(
-                staging
-                    .join(path)
-                    .canonicalize()?
-                    .starts_with(staging.join("artifacts")),
-                "artifact outside private workspace"
-            );
+            Self::check_artifact(staging, path)?;
             record["path"] = json!(destination.join(path));
         }
         fs::write(
@@ -195,8 +232,12 @@ impl Graph {
     }
 
     pub fn read_state(&self, workspace: &Path) -> Result<Vec<Value>> {
-        let mut actual: Value =
-            serde_json::from_slice(&fs::read(workspace.join("workspace-state.json"))?)?;
+        let state = workspace.join("workspace-state.json");
+        ensure!(
+            state.symlink_metadata()?.is_file(),
+            "expected a regular workspace-state.json"
+        );
+        let mut actual: Value = serde_json::from_slice(&fs::read(state)?)?;
         let mut artifacts = std::mem::take(
             actual
                 .pointer_mut("/object/artifacts")
@@ -213,13 +254,14 @@ impl Graph {
             ensure!(
                 record["source"]["type"] == "remote"
                     && checksum.len() == 64
-                    && checksum.bytes().all(|b| b.is_ascii_hexdigit())
-                    && path
-                        .canonicalize()?
-                        .starts_with(workspace.join("artifacts")),
+                    && checksum.bytes().all(|b| b.is_ascii_hexdigit()),
                 "expected a verified remote SwiftPM artifact"
             );
-            record["path"] = json!(path.strip_prefix(workspace)?);
+            let relative = path
+                .strip_prefix(workspace)
+                .context("artifact outside private workspace")?;
+            Self::check_artifact(workspace, relative)?;
+            record["path"] = json!(relative);
         }
         Ok(artifacts)
     }
@@ -231,4 +273,26 @@ fn standard_xcode_uses_the_same_graph_as_the_version_command() {
     if let Some(identity) = selected_xcode() {
         assert_eq!(identity, version("xcodebuild", "-version").unwrap());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn versioned_manifests_are_rechecked_during_restore() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("Package.swift");
+    let lock = root.path().join("Package.resolved");
+    fs::write(&file, "").unwrap();
+    fs::write(&lock, "").unwrap();
+    let graph = Graph {
+        id: String::new(),
+        pins: vec![],
+        manifest: (file, vec![]),
+        variants: vec![],
+        resolved: (lock, vec![]),
+    };
+    fs::write(root.path().join("README.swift"), "").unwrap();
+    graph.unchanged().unwrap();
+    // A case-insensitive volume also lets SwiftPM find a lowercase name.
+    fs::write(root.path().join("package@swift-6.3.swift"), "").unwrap();
+    assert!(graph.unchanged().is_err());
 }

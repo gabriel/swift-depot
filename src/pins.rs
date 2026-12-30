@@ -115,6 +115,10 @@ impl Pin {
                 .args([
                     "-c",
                     "core.hooksPath=/dev/null",
+                    // A global fsmonitor can spawn a daemon and leave a live
+                    // socket in .git while we are preparing a portable tree.
+                    "-c",
+                    "core.fsmonitor=false",
                     "-c",
                     "fetch.fsckObjects=true",
                 ])
@@ -123,6 +127,9 @@ impl Pin {
         };
         fs::create_dir(dir)?;
         run(&mut git(&["init", "--quiet", "--template="]))?;
+        // The resolver and subsequent builds run their own Git commands.
+        // Keep the override in the repository so private copies inherit it.
+        run(&mut git(&["config", "--local", "core.fsmonitor", "false"]))?;
         run(&mut git(&["remote", "add", "origin", &self.location]))?;
         run(&mut git(&[
             "fetch",
@@ -147,13 +154,14 @@ impl Pin {
             fs::read_to_string(dir.join(".git/HEAD"))?.trim() == revision,
             "Git did not check out {revision}"
         );
+        // Without a tracked .gitmodules, native SwiftPM leaves any orphan
+        // gitlinks empty. Continue to reject configured submodules.
         let files = git(&["ls-files", "--stage", "-z"]).output()?;
         ensure!(files.status.success(), "could not inspect Git checkout");
+        let mut entries = files.stdout.split(|&byte| byte == 0);
         ensure!(
-            !files
-                .stdout
-                .split(|&byte| byte == 0)
-                .any(|line| line.starts_with(b"160000 ")),
+            !entries.clone().any(|line| line.ends_with(b"\t.gitmodules"))
+                || !entries.any(|line| line.starts_with(b"160000 ")),
             "submodules require native SwiftPM"
         );
         ensure!(dir.join("Package.swift").is_file(), "missing Package.swift");
@@ -168,7 +176,7 @@ impl Pin {
         timing: &Timings,
     ) -> Result<Installed> {
         let revision = self.state.revision.as_str();
-        let id = key(&[b"source", self.location.as_bytes(), revision.as_bytes()]);
+        let id = key(&[b"source-v2", self.location.as_bytes(), revision.as_bytes()]);
         let entry = sources.join(&id);
         let mut fetched = false;
         if !entry.try_exists()? {

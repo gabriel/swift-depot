@@ -1,4 +1,5 @@
 mod cache;
+mod local;
 mod pins;
 mod store;
 mod swiftpm;
@@ -92,17 +93,32 @@ struct Receipt {
     sources: Vec<String>,
     artifacts: Vec<Value>,
     artifact_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    local_dependencies: Vec<usize>,
 }
 
 impl Receipt {
-    fn report(&self, graph: &Graph, packages_path: PathBuf) -> Result<RestoreReport> {
+    fn report(
+        &self,
+        graph: &Graph,
+        packages_path: PathBuf,
+        timing: &Timings,
+    ) -> Result<RestoreReport> {
         // The receipt holds relative paths. Private checkout paths must never
         // influence the identity of the validated dependency contents.
-        let fingerprint = store::key(&[
-            b"verified-graph-v1",
-            graph.id.as_bytes(),
-            &serde_json::to_vec(self)?,
-        ]);
+        let receipt = serde_json::to_vec(self)?;
+        // Local frameworks are supplied by the caller. Rebuilding one
+        // must change the build fingerprint without invalidating Git pins.
+        let mut local_hashes = Vec::new();
+        for record in &self.artifacts {
+            if record["source"]["type"] == "local" {
+                let path = graph.locals.framework(record)?.canonicalize()?;
+                local_hashes.push(timing.digest(&path)?);
+            }
+        }
+        let mut fields: Vec<&[u8]> = vec![b"verified-graph-v1", graph.id.as_bytes(), &receipt];
+        fields.extend(local_hashes.iter().map(String::as_bytes));
+        let fingerprint = store::key(&fields);
         Ok(RestoreReport {
             schema_version: 1,
             packages_path,
@@ -139,9 +155,10 @@ impl Receipt {
             dir.symlink_metadata()?.is_dir() && dir.join("checkouts").symlink_metadata()?.is_dir(),
             "expected private package directories"
         );
+        let (artifacts, local_dependencies) = graph.read_state(dir)?;
         ensure!(
-            graph.read_state(dir)? == self.artifacts,
-            "artifact records changed"
+            artifacts == self.artifacts && local_dependencies == self.local_dependencies,
+            "artifact records or local dependencies changed"
         );
         let (sources, artifacts) = rayon::join(
             || self.verify_sources(graph, dir, timing),
@@ -250,15 +267,16 @@ impl Args {
             (_, _, true) => CacheStatus::WorkspaceHit,
             _ => CacheStatus::CacheHit,
         };
-        let verify_existing = |receipt: &Receipt| -> Result<RestoreReport> {
+        let verify_existing = |receipt: &Receipt| -> Result<()> {
             receipt
                 .verify_workspace(graph, &destination, timing)
                 .with_context(|| format!("move {} aside and retry", destination.display()))?;
             eprintln!("swiftdepot: verified existing workspace");
-            receipt.report(graph, destination.clone())
+            Ok(())
         };
         if existing && let Some(receipt) = &cached {
-            return verify_existing(receipt);
+            verify_existing(receipt)?;
+            return receipt.report(graph, destination, timing);
         }
 
         let staging = tempfile::tempdir_in(&scratch)?;
@@ -307,13 +325,15 @@ impl Args {
             previous => {
                 eprintln!("swiftdepot: validating graph with the native resolver");
                 fs::create_dir(&artifacts)?;
-                graph.write_state(dir, dir, &[])?;
+                graph.write_state(dir, dir, &[], &[])?;
                 stats.native_resolution = true;
                 timing.native_resolution.measure(|| input.resolve(dir))?;
                 graph.unchanged()?;
+                let (records, local_dependencies) = graph.read_state(dir)?;
                 let resolved = Receipt {
                     sources,
-                    artifacts: graph.read_state(dir)?,
+                    artifacts: records,
+                    local_dependencies,
                     artifact_hash: timing.digest(&artifacts)?,
                 };
                 if let Some(previous) = previous {
@@ -323,18 +343,32 @@ impl Args {
                     );
                 }
                 resolved.verify_sources(graph, dir, timing)?;
-                resolved.publish(&self.cache, dir, &path, timing)?;
-                drop(writer);
                 resolved
             }
         };
-        // A cache clear must not delete edits in a surviving worktree.
+        // Finish validation, including hashing any project-supplied local
+        // frameworks, before publishing a new graph or private workspace.
         if existing {
-            return verify_existing(&receipt);
+            // A cache clear must not delete edits in a surviving worktree.
+            verify_existing(&receipt)?;
+        } else {
+            graph.write_state(
+                dir,
+                &destination,
+                &receipt.artifacts,
+                &receipt.local_dependencies,
+            )?;
         }
-        graph.write_state(dir, &destination, &receipt.artifacts)?;
-        fs::rename(dir, &destination)?;
-        receipt.report(graph, destination)
+        let report = receipt.report(graph, destination.clone(), timing)?;
+        if writer.is_some() {
+            graph.unchanged()?;
+            receipt.publish(&self.cache, dir, &path, timing)?;
+            drop(writer);
+        }
+        if !existing {
+            fs::rename(dir, &destination)?;
+        }
+        Ok(report)
     }
 }
 

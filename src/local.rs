@@ -1,0 +1,209 @@
+//! Xcode declares local packages in project files. Standalone clients list
+//! their paths explicitly so offline restores never evaluate a Swift manifest.
+//! A receipt refers to these declarations by index. Even a reference to ".."
+//! can then move between checkouts with different directory names.
+use crate::store::key;
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+#[derive(PartialEq)]
+struct Package {
+    path: PathBuf,
+    name: String,
+    identity: String,
+}
+
+impl Package {
+    fn reference(&self, kind: &str) -> Value {
+        json!({"identity": self.identity, "kind": kind, "location": self.path, "name": self.name})
+    }
+}
+
+#[derive(Default, PartialEq)]
+pub struct Packages(Vec<Package>);
+
+impl Packages {
+    pub fn add(&mut self, base: &Path, relative: &Path) -> Result<()> {
+        ensure!(
+            relative.is_relative(),
+            "expected a relative local package path"
+        );
+        // SwiftPM preserves symlinks such as a vendored package linked to a
+        // tool installation. Only normalize lexical path components here.
+        let mut path = std::env::current_dir()?.join(base).canonicalize()?;
+        for component in relative.components() {
+            match component {
+                Component::ParentDir => ensure!(path.pop(), "invalid local package path"),
+                Component::Normal(name) => path.push(name),
+                Component::CurDir => (),
+                _ => anyhow::bail!("invalid local package path"),
+            }
+        }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid local package name")?
+            .to_owned();
+        let identity = name.to_lowercase();
+        if let Some(existing) = self.0.iter().find(|p| p.identity == identity) {
+            ensure!(existing.path == path, "ambiguous local package {identity}");
+        } else {
+            self.0.push(Package {
+                path,
+                name,
+                identity,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn project(&mut self, file: &Path, bytes: &[u8]) -> Result<()> {
+        let marker = b"XCLocalSwiftPackageReference";
+        if !bytes.windows(marker.len()).any(|s| s == marker) {
+            return Ok(());
+        }
+        // Let the system plist parser handle quoting and comments in pbxproj.
+        let output = Command::new("/usr/bin/plutil")
+            .args(["-convert", "json", "-o", "-", "--"])
+            .arg(file)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "cannot read local references in {}",
+            file.display()
+        );
+        let plist: Value = serde_json::from_slice(&output.stdout)?;
+        let base = file
+            .parent()
+            .and_then(Path::parent)
+            .context("missing project parent")?;
+        let mut paths = Vec::new();
+        for entry in plist["objects"]
+            .as_object()
+            .context("missing Xcode objects")?
+            .values()
+        {
+            if entry["isa"] == "XCLocalSwiftPackageReference" {
+                paths.push(
+                    entry["relativePath"]
+                        .as_str()
+                        .context("missing local package path")?,
+                );
+            }
+        }
+        paths.sort_unstable();
+        for path in paths {
+            self.add(base, Path::new(path))?;
+        }
+        Ok(())
+    }
+
+    pub fn inputs(&self, hashes: &mut Vec<String>) -> Result<()> {
+        // Declaration paths and order are already in the project or CLI key.
+        for package in &self.0 {
+            let file = package.path.join("Package.swift");
+            let bytes = fs::read(&file)
+                .with_context(|| format!("reading local manifest {}", file.display()))?;
+            hashes.push(key(&[b"local-package", &bytes]));
+            hashes.extend(crate::swiftpm::variants(&file)?);
+        }
+        Ok(())
+    }
+
+    fn package(&self, index: usize) -> Result<&Package> {
+        self.0.get(index).context("unknown local package index")
+    }
+
+    pub fn index(&self, owner: &Value) -> Result<usize> {
+        let id = owner["identity"]
+            .as_str()
+            .context("missing local package identity")?;
+        let kind = owner["kind"]
+            .as_str()
+            .context("missing local package kind")?;
+        let index = self.0.iter().position(|p| p.identity == id).with_context(|| format!(
+            "undeclared local package {id}, use --local-package PATH for a standalone package"
+        ))?;
+        ensure!(
+            matches!(kind, "root" | "fileSystem") && *owner == self.0[index].reference(kind),
+            "unexpected local package reference for {id}"
+        );
+        Ok(index)
+    }
+
+    pub fn dependency(&self, index: usize) -> Result<Value> {
+        let package = self.package(index)?;
+        Ok(json!({
+            "basedOn": null, "packageRef": package.reference("fileSystem"),
+            "state": {"name": "fileSystem", "path": package.path}, "subpath": package.identity
+        }))
+    }
+
+    fn owner(&self, record: &Value) -> Result<&Package> {
+        let index = record["packageRef"]["index"]
+            .as_u64()
+            .context("missing local artifact owner")?;
+        self.package(usize::try_from(index)?)
+    }
+
+    // Local frameworks belong to the project. Never copy them into the
+    // artifact store. A project may link the framework to a shared build.
+    pub fn framework(&self, record: &Value) -> Result<PathBuf> {
+        let path = Path::new(
+            record["path"]
+                .as_str()
+                .context("missing local artifact path")?,
+        );
+        ensure!(
+            record["kind"] == json!({"xcframework": {}})
+                && record["source"] == json!({"type": "local"})
+                && path.extension().is_some_and(|ext| ext == "xcframework")
+                && path.components().all(|c| matches!(c, Component::Normal(_))),
+            "invalid local XCFramework record"
+        );
+        let path = self.owner(record)?.path.join(path);
+        ensure!(
+            path.join("Info.plist").is_file(),
+            "prepare the local XCFramework at {} before restoring",
+            path.display()
+        );
+        Ok(path)
+    }
+
+    pub fn normalize_artifact(&self, record: &mut Value) -> Result<()> {
+        let owner = &record["packageRef"];
+        let index = self.index(owner)?;
+        record["packageRef"] = json!({"kind": owner["kind"], "index": index});
+        if record["source"]["type"] == "local" {
+            let path = Path::new(
+                record["path"]
+                    .as_str()
+                    .context("missing local artifact path")?,
+            );
+            record["path"] = json!(
+                path.strip_prefix(&self.0[index].path)
+                    .context("local artifact outside package")?
+            );
+            self.framework(record)?;
+        }
+        Ok(())
+    }
+
+    pub fn expand_artifact(&self, record: &mut Value) -> Result<()> {
+        if record["source"]["type"] == "local" {
+            record["path"] = json!(self.framework(record)?);
+        }
+        let kind = record["packageRef"]["kind"]
+            .as_str()
+            .context("missing artifact owner kind")?;
+        ensure!(
+            matches!(kind, "root" | "fileSystem"),
+            "invalid local package kind"
+        );
+        record["packageRef"] = self.owner(record)?.reference(kind);
+        Ok(())
+    }
+}

@@ -76,7 +76,8 @@ The review reproduced a stale hit by adding `Package@swift-6.swift` with
 a different dependency to an already restored package. SwiftPM selected the
 new dependency while the previous CLI returned the old directory. The new
 key includes filenames and contents and rechecks them during restore.
-Projects without variants keep their existing graph IDs.
+Version 0.2.0 also changes the source and graph keys for all projects to
+isolate checkouts created with the new Git configuration.
 
 An Xcode fixture also returned an artifact path containing `..` that resolved
 inside the workspace. The old reader could publish that record before the
@@ -122,8 +123,10 @@ to reject it and SwiftDepot to leave no usable graph. A second manifest
 specifies the correct checksum. After native resolution, the test removes
 the Git remote and download cache, restores offline into a new scratch
 directory, builds the client, checks that it prints `42` and confirms an
-edit to the restored framework is detected. The optional payload pads the
-compiled library. The benchmark excludes compilation and ZIP creation.
+edit to the restored framework is detected. The test also builds a standalone SwiftPM
+client with a symlink to a local XCFramework. It moves the client, restores
+offline and checks the executable's output and fingerprint after compilation.
+The optional payload pads the compiled library. The benchmark excludes compilation and ZIP creation.
 
 ### Workspace invalidation
 
@@ -134,7 +137,36 @@ scheme filenames and using the XML reference order keeps equivalent
 relative checkouts independent of their absolute locations. Even inactive
 shared scheme edits invalidate the graph. Unsupported location kinds, a
 missing project, malformed XML and nested workspaces fail before fetching.
-Use native resolution for local packages or user-specific schemes.
+Use native resolution for user-specific schemes and local packages listed
+directly in the workspace XML. The CLI reads relative local package references
+in the individual project files.
+
+### Compatibility checks for v0.2.0
+
+Five application dependency graphs exposed several differences between the
+original fixtures and actual builds. These cases now have focused regression
+tests in [tests/restore](https://github.com/gabriel/swift-depot/tree/v0.2.0/tests/restore).
+
+| Condition | Previous result | What to verify now |
+| --- | --- | --- |
+| Git's filesystem monitor is enabled globally | A live socket appeared in a source checkout, or native resolution waited on the daemon's inherited pipes. | The managed repositories and resolver subprocesses disable the monitor. The user's Git settings stay intact. |
+| A dependency contains an unused gitlink and no `.gitmodules` | Installation stopped as if a submodule needed fetching. | The directory stays empty. A configured submodule still requires the native client. |
+| A project references a local package | SwiftPM could add a valid `fileSystem` record to the locked Git dependencies, causing a layout error. | The exact local record must match a declared package. The Git pins, revisions and remaining v7 fields must still match. |
+| Local and remote XCFrameworks coexist | The reader expected every binary to be a verified download. | Local binaries must be present under a declared package path. The CLI hashes their current contents in place and verifies cached remote files separately. |
+| A worktree changes names | A parent package can have a different SwiftPM identity in the new checkout. | Receipts use declaration order. An offline restore reconstructs paths, names and identities from the current checkout. |
+
+Standalone Swift manifests are executable code. Explicit `--local-package`
+arguments identify local inputs without evaluating that code on a cache hit.
+The graph tracks the declared manifests and their versioned variants. It
+does not track arbitrary inputs read by those manifests. A local binary may
+be a symlink to a trusted build. Its target stays outside the cache and a
+rebuild changes the reported fingerprint. Cache inventory and pruning do
+not count or delete locally supplied binaries.
+
+Measure time to a usable build as well as restore time. An explicit second
+`xcodebuild -resolvePackageDependencies` can evaluate manifests again. Pass
+the restored directory directly to the build and compare it with a native
+build using the same destination, cache warmth and compiler settings.
 
 ### Cache maintenance
 

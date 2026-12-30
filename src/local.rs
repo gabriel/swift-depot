@@ -26,6 +26,15 @@ impl Package {
 pub struct Packages(Vec<Package>);
 
 impl Packages {
+    // Xcode can use a single local package's resolution without writing a
+    // shared lockfile. Never guess which package owns a larger graph.
+    pub fn sole_lockfile(&self) -> Option<PathBuf> {
+        let [package] = self.0.as_slice() else {
+            return None;
+        };
+        Some(package.path.join("Package.resolved"))
+    }
+
     pub fn add(&mut self, base: &Path, relative: &Path) -> Result<()> {
         ensure!(
             relative.is_relative(),
@@ -142,6 +151,28 @@ impl Packages {
         }))
     }
 
+    pub fn dependency_index(&self, record: &mut Value) -> Result<usize> {
+        // Xcode spells temporary checkouts under /var, even when the
+        // project directory was canonicalized to /private/var. Match only
+        // that system alias and require both state paths to agree.
+        #[cfg(target_os = "macos")]
+        if let Some(path) = record["packageRef"]["location"].as_str()
+            && path.starts_with("/var/")
+            && record["state"]["path"] == path
+        {
+            let canonical = format!("/private{path}");
+            if self
+                .0
+                .iter()
+                .any(|p| p.path.as_os_str() == canonical.as_str())
+            {
+                record["packageRef"]["location"] = json!(canonical);
+                record["state"]["path"] = json!(canonical);
+            }
+        }
+        self.index(&record["packageRef"])
+    }
+
     fn owner(&self, record: &Value) -> Result<&Package> {
         let index = record["packageRef"]["index"]
             .as_u64()
@@ -206,4 +237,24 @@ impl Packages {
         record["packageRef"] = self.owner(record)?.reference(kind);
         Ok(())
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn xcode_var_alias_requires_the_declared_location_and_matching_state() {
+    let packages = Packages(vec![Package {
+        path: "/private/var/folders/work/Core".into(),
+        name: "Core".into(),
+        identity: "core".into(),
+    }]);
+    let expected = packages.dependency(0).unwrap();
+    let mut record = expected.clone();
+    record["packageRef"]["location"] = json!("/var/folders/work/Core");
+    assert!(packages.dependency_index(&mut record).is_err());
+    record["state"]["path"] = json!("/var/folders/work/Core");
+    assert_eq!(packages.dependency_index(&mut record).unwrap(), 0);
+    assert_eq!(record, expected);
+    record["packageRef"]["location"] = json!("/var/folders/other/Core");
+    record["state"]["path"] = json!("/var/folders/other/Core");
+    assert!(packages.dependency_index(&mut record).is_err());
 }

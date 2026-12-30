@@ -441,3 +441,65 @@ fn evicted_objects_can_be_restored_without_changing_an_existing_workspace() {
     fs::remove_dir_all(cache).unwrap();
     assert_eq!(fixture.path("original"), original);
 }
+
+#[test]
+fn workspace_tracks_referenced_projects_shared_schemes_and_its_own_lockfile() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let name = "Demo.xcworkspace";
+    let workspace = root.join(name);
+    let lock = workspace.join("xcshareddata/swiftpm/Package.resolved");
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::rename(&fixture.lock, &lock).unwrap();
+    let project = root.join("Lib & Tools/Library.xcodeproj");
+    fs::create_dir_all(&project).unwrap();
+    let file = project.join("project.pbxproj");
+    fs::write(&file, "Library").unwrap();
+    let xml = workspace.join("contents.xcworkspacedata");
+    let contents = r#"<Workspace version="1.0">
+        <Group location="group:Lib &amp; Tools">
+            <FileRef location="group:Library.xcodeproj"/>
+            <FileRef location="container:App.xcodeproj"/>
+        </Group>
+    </Workspace>"#;
+    fs::write(&xml, contents).unwrap();
+    let command = |offline: bool, scheme: &str| {
+        let mut cmd = fixture.swiftdepot("work");
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.env("FIXTURE_WORKSPACE", name)
+            .args(["xcode", name, "--scheme", scheme]);
+        cmd
+    };
+    fail(
+        command(false, "App").env("FIXTURE_FAILURE", "project"),
+        "changed during restore",
+    );
+    fs::write(root.join("App.xcodeproj/project.pbxproj"), "App").unwrap();
+    fail(&mut command(true, "App"), "offline");
+    let cold = report(&mut command(false, "App"));
+    assert_eq!(cold, report(&mut command(true, "App")));
+    fail(&mut command(true, "Other"), "offline");
+    fs::write(&file, "changed").unwrap();
+    fail(&mut command(true, "App"), "offline");
+    fs::write(&file, "Library").unwrap();
+    for base in [&project, &workspace] {
+        let scheme = base.join("xcshareddata/xcschemes/App.xcscheme");
+        fs::create_dir_all(scheme.parent().unwrap()).unwrap();
+        fs::write(&scheme, "shared").unwrap();
+        fail(&mut command(true, "App"), "offline");
+        fs::remove_file(scheme).unwrap();
+    }
+    assert_eq!(cold, report(&mut command(true, "App")));
+    fs::write(&xml, format!("{contents}\n")).unwrap();
+    fail(&mut command(true, "App"), "offline");
+    fs::write(
+        &xml,
+        "<Workspace><FileRef location=\"group:Missing.xcodeproj\"/></Workspace>",
+    )
+    .unwrap();
+    fail(&mut command(true, "App"), "Missing.xcodeproj");
+    fs::write(&xml, "<Workspace>").unwrap();
+    fail(&mut command(true, "App"), "parsing");
+}

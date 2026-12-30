@@ -9,6 +9,9 @@ if sys.argv[1:] == ["-version"]:
     print(os.getenv("FIXTURE_XCODE", "Xcode 27"))
     sys.exit(0)
 
+if "FIXTURE_WORKSPACE" in os.environ:
+    if "-project" in sys.argv or "-workspace" not in sys.argv or sys.argv[sys.argv.index("-workspace") + 1] != os.environ["FIXTURE_WORKSPACE"]:
+        sys.exit("Expected -workspace instead of -project")
 for flag in ("-onlyUsePackageVersionsFromResolvedFile", "-skipPackageUpdates", "-resolvePackageDependencies"):
     if flag not in sys.argv:
         sys.exit(f"Missing {flag}")
@@ -29,7 +32,9 @@ state["object"]["artifacts"] = [{
     "targetName": "Kit",
 }]
 failure = os.getenv("FIXTURE_FAILURE")
-if failure == "revision":
+if failure == "project":
+    Path("App.xcodeproj/project.pbxproj").write_text("changed during resolution")
+elif failure == "revision":
     dependency["state"]["checkoutState"]["revision"] = "0" * 40
 elif failure == "escaped":
     state["object"]["artifacts"][0]["path"] = str(path)

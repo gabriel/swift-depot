@@ -1,6 +1,7 @@
 mod pins;
 mod store;
 mod swiftpm;
+mod workspace;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;

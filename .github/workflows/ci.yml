@@ -21,27 +21,33 @@ jobs:
       - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
           version: 2026.8.8
-      - name: Select a Swift 6.3 or newer toolchain
+      - name: Find installed Xcodes with Swift 6.3 or newer
         run: |
+          versions="$RUNNER_TEMP/xcode-versions"
           for xcode in "$(xcode-select -p)" /Applications/Xcode*.app/Contents/Developer; do
             export DEVELOPER_DIR="$xcode"
             if xcrun swift --version | grep -Eq 'Swift version (6\.([3-9]|[1-9][0-9]+)|[7-9]\.|[1-9][0-9]+\.)'; then
-              xcodebuild -version
-              echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-              exit 0
+              version="$(xcodebuild -version | awk 'NR == 1 {print $2}')"
+              printf '%s\t%s\n' "$version" "$xcode" >> "$versions"
             fi
           done
-          echo "Swift 6.3 or newer is required" >&2
-          exit 1
+          test -s "$versions" || { echo "Swift 6.3 or newer is required" >&2; exit 1; }
+          sort -V "$versions" | awk '!seen[$1]++' | sed -n '1p;$p' | cut -f2- | uniq > "$RUNNER_TEMP/xcodes"
+          echo "DEVELOPER_DIR=$(tail -1 "$RUNNER_TEMP/xcodes")" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: scripts/package.sh
-      - name: Restore two locked Swift packages with the archived CLI
+      - name: Restore locked packages and build a binary workspace with the archived CLI
         run: |
           stage="$(mktemp -d)"
           tar -xzf target/dist/*.tar.gz -C "$stage" swiftdepot
           python3 scripts/benchmark.py --binary "$stage/swiftdepot" --runs 1 --pins 2 --files 3
+          while IFS= read -r xcode; do
+            export DEVELOPER_DIR="$xcode"
+            xcodebuild -version
+            python3 tests/xcframework.py "$stage/swiftdepot"
+          done < "$RUNNER_TEMP/xcodes"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: swiftdepot-macos-arm64

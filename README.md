@@ -19,6 +19,10 @@ code. SwiftDepot handles the restore between those steps. It works best when
 you reuse dependencies across builds. [See the measurements](#performance)
 before adding it to a one-off job.
 
+[Install](#install) · [Xcode](#xcode-project) · [Workspaces](#xcode-workspace) ·
+[SwiftPM](#standalone-swift-package) · [Profiling](#profile-a-restore) ·
+[Cache maintenance](#inspect-and-prune-the-cache)
+
 ## Install
 
 The [release archive](https://github.com/gabriel/swift-depot/releases/latest)
@@ -34,9 +38,9 @@ To pin the CLI with [mise](https://mise.jdx.dev/), add this entry to
 "github:gabriel/swift-depot" = "0.1.0"
 ```
 
-The examples below assume mise is active in the shell. The versioned manifest
-fix and `--json-stats` are newer than v0.1.0. [Build from source](#development)
-to try them.
+The examples assume mise is active in the shell. Workspace support, cache
+commands, `--json-stats` and versioned manifest tracking are newer than
+v0.1.0. [Build from source](#development) to use them today.
 
 ## Use it
 
@@ -59,6 +63,27 @@ xcodebuild -project MyApp.xcodeproj -scheme MyApp \
   -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates build
 ```
 
+### Xcode workspace
+
+Pass the `.xcworkspace` itself when a scheme spans projects. SwiftDepot reads
+`Suite.xcworkspace/xcshareddata/swiftpm/Package.resolved` and invokes
+`xcodebuild -workspace` for native resolution.
+
+```sh
+set -eu
+packages="$(swiftdepot --cache "$HOME/Library/Caches/swiftdepot" \
+  --scratch "$PWD/.build/swiftdepot" xcode Suite.xcworkspace --scheme App)"
+xcodebuild -workspace Suite.xcworkspace -scheme App \
+  -clonedSourcePackagesDirPath "$packages" \
+  -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates build
+```
+
+The graph includes `contents.xcworkspacedata`, each referenced
+`project.pbxproj`, the scheme name and shared `.xcscheme` files in the
+workspace and its projects. Changes to any of these select a new graph.
+Use shared schemes. User-specific schemes, nested workspaces and local
+package references fall outside this model.
+
 ### Standalone Swift package
 
 Run from the directory containing `Package.swift` and `Package.resolved`.
@@ -70,7 +95,7 @@ packages="$(swiftdepot --cache "$HOME/Library/Caches/swiftdepot" \
 swift build --scratch-path "$packages" --force-resolved-versions
 ```
 
-For either command, put `--offline` before the subcommand to forbid Git
+For all restores, put `--offline` before the subcommand to forbid Git
 fetches and native resolution during restore. It still checks the toolchain
 and verifies files. The subsequent build has its own network behavior.
 Use `--jobs N` to limit concurrent installs (default 6, range 1–32).
@@ -134,7 +159,7 @@ limitations and proposed improvements.
 
 ## JSON interface
 
-Use `--json` with either subcommand for one JSON object on stdout. Failed
+Use `--json` with either restore command for one JSON object on stdout. Failed
 restores return a nonzero status and no result.
 
 ```sh
@@ -154,12 +179,58 @@ Use `fingerprint` as the dependency input to a downstream build key. Include
 your own sources, settings and native toolchain too. The fingerprint is
 independent of the scratch path and may change with the cache format.
 
+### Profile a restore
+
 Use `--json-stats` in place of `--json` to add a `stats` object. It reports
 `elapsed_ms`, the number of Git revisions fetched by this invocation
 (`fetched_pins`), and two booleans, `native_resolution` and
 `reused_workspace`. For example, after a source eviction SwiftDepot can
 fetch a missing revision without running the resolver. Statistics stay
 out of the fingerprint.
+
+`stats.cache_status` gives the main reason for the work performed. A
+`workspace_hit` verifies in place and a `cache_hit` creates private copies.
+The miss reasons are `missing_graph`, `missing_sources` and `missing_artifacts`.
+If several inputs are missing, the need for native resolution takes priority.
+Use the fetch count to see whether sources were downloaded too.
+
+`stats.timings_us` reports microseconds spent on `toolchain`, `lock_wait`,
+`git`, `copy`, `verification` and `native_resolution`. Times accumulate
+across workers. They can overlap and their sum can exceed wall time.
+See the [profiling guide](docs/evaluation.md#profiling-restores) to compare
+worker counts, simultaneous worktrees and large binary targets.
+
+## Inspect and prune the cache
+
+These commands only need a cache path. Inspect lists graph IDs, missing
+source and artifact objects, reference counts and logical bytes. Use
+`--json` for full references and a machine-readable inventory.
+
+```sh
+cache="$HOME/Library/Caches/swiftdepot"
+swiftdepot --cache "$cache" cache inspect
+swiftdepot --cache "$cache" cache prune --dry-run
+```
+
+Pruning **previews by default**. Without a selection it targets only orphaned
+objects, such as sources left by a failed resolution. To retire a graph,
+copy its full ID from inspection and pass `--graph ID`. Repeat that option
+for multiple graphs. Review the preview before adding `--apply`.
+
+```sh
+# Set graph_id to a full ID from cache inspect.
+swiftdepot --cache "$cache" cache prune --graph "${graph_id:?set graph_id}"
+# Apply the same selection only when ready.
+swiftdepot --cache "$cache" cache prune --graph "${graph_id:?set graph_id}" --apply
+```
+
+Apply recalculates the plan under an exclusive cache lock, verifies objects
+before removal and preserves every object referenced by a retained receipt.
+It refuses a busy cache. Stop older CLI versions first because they do not
+take the cache-wide lock. Pruning never scans private scratch directories.
+Forgetting a graph requires another online validation even if its workspace
+survives. Logical bytes exclude lock files and temporary data. APFS clones
+can share storage, so physical space recovered may be smaller.
 
 ## Storage and limits
 
@@ -172,9 +243,9 @@ out of the fingerprint.
 - An offline miss means the required data is unavailable. Retry online
   with the same inputs and cache. If a digest differs, inspect the reported
   path and save any edits before moving it aside and retrying.
-- There is no automatic eviction. Stop active restores and builds before
-  clearing disposable directories. Removing the shared cache requires
-  another online validation even if a private workspace survives.
+- There is no automatic eviction. Keep scratch paths outside the cache's
+  `graphs`, `sources` and `artifacts` directories. Stop restores and builds
+  before manually clearing disposable directories.
 
 ## Development
 
@@ -188,9 +259,12 @@ mise exec -- cargo test --locked
 mise exec -- scripts/package.sh
 ```
 
-Tests use local Git repositories, a fixture for Xcode resolution and real
-SwiftPM resolution and compilation. CI exercises the packaged CLI before
-publishing the tested archive and checksums on a matching version tag.
+Run `python3 tests/xcframework.py target/release/swiftdepot` on Apple Silicon
+to build and run a two-project Xcode workspace with a real binary dependency.
+The test generates its own archive and Git repository. CI runs it with the
+packaged CLI on the oldest and newest installed Xcodes with Swift 6.3 or
+newer. The Rust suite also exercises SwiftPM compilation and simulated Xcode
+failures. Matching version tags publish the tested archive and checksums.
 
 [Report an issue](https://github.com/gabriel/swift-depot/issues/new) with
 your SwiftDepot and Xcode versions, the subcommand, and redacted diagnostics.

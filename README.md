@@ -21,7 +21,8 @@ before adding it to a one-off job.
 
 [Install](#install) · [Xcode](#xcode-project) · [Workspaces](#xcode-workspace) ·
 [SwiftPM](#standalone-swift-package) · [Local packages](#local-packages-and-frameworks) ·
-[Prebuilts](#swiftpm-prebuilt-libraries) · [Profiling](#profile-a-restore) ·
+[Prebuilts](#swiftpm-prebuilt-libraries) · [Incremental builds](#incremental-builds) ·
+[Profiling](#profile-a-restore) ·
 [Cache maintenance](#inspect-and-prune-the-cache)
 
 ## Install
@@ -108,6 +109,40 @@ fetches and native resolution during restore. It still checks the toolchain
 and verifies files. The subsequent build has its own network behavior.
 Use `--jobs N` to limit concurrent installs (default 6, range 1–32).
 
+### Incremental builds
+
+Keep the same scratch directory for repeat builds in a worktree. Pass the
+returned path straight to `swift build` or `xcodebuild`. A separate resolve
+step can repeat manifest evaluation. For Xcode, reuse DerivedData as well.
+
+**Development build after v0.2.1.** The default still verifies file contents.
+For standalone packages using Xcode's default Swift compiler, SwiftDepot
+remembers the exact output of `swift --version`. It checks the selected
+compiler and host on every restore. Custom launchers and toolchain overrides
+still run the native version command.
+
+For a trusted, persistent workspace on local APFS, opt in to `--incremental`
+before the subcommand. Set `SWIFTDEPOT` to the absolute path of your
+[development CLI](#development) at `target/release/swiftdepot`.
+
+```sh
+set -eu
+packages="$("${SWIFTDEPOT:?set SWIFTDEPOT}" --cache "$HOME/Library/Caches/swiftdepot" \
+  --scratch "$PWD/.build/swiftdepot" --incremental package .)"
+swift build --scratch-path "$packages" --force-resolved-versions
+```
+
+The first run records file metadata alongside the private workspace.
+Later runs still check workspace state, file paths and symlinks. When the
+expected digest and metadata match, SwiftDepot skips reading file contents
+for that tree. A changed tree gets a full check. Fresh copies, downloads and
+project-supplied local frameworks always get full content checks.
+
+This shortcut relies on trustworthy file identities and high-resolution
+change times. Omit `--incremental` on shared or coarse-timestamp filesystems,
+after restoring a filesystem snapshot, or whenever you need every byte
+verified. It works with `--offline` and with either restore command.
+
 ### Local packages and frameworks
 
 SwiftDepot reads relative `XCLocalSwiftPackageReference` entries in Xcode
@@ -183,23 +218,25 @@ Package.resolved + project or manifest + toolchain
 
 ## Performance
 
-Median wall time for a release build versus
+Median wall time for the development CLI built in release mode versus
 `swift package --force-resolved-versions resolve` on an M2 Pro Mac with APFS,
 macOS 27.3 and Swift 6.4.4. Seven trials used six local Git repositories
-with 100 generated 4 KiB Swift files each. Times include process startup.
-They exclude network transfers, binary downloads and compilation.
+with 100 generated 4 KiB Swift files each. These results use the default
+full content checks and include process startup. They exclude network
+transfers, binary downloads and compilation.
 
 | Restore | SwiftDepot | SwiftPM |
 | --- | ---: | ---: |
-| Empty caches, new workspace | 1.344 s | 1.299 s |
-| Warm caches, new workspace | 0.221 s | 0.491 s |
-| Warm caches, same workspace | 0.149 s | 0.282 s |
+| Empty caches, new workspace | 1.368 s | 1.261 s |
+| Warm caches, new workspace | 0.087 s | 0.475 s |
+| Warm caches, same workspace | 0.020 s | 0.282 s |
 
 The first restore took longer because SwiftDepot populated and checked the
-cache as well as running SwiftPM. Warm restores avoided the resolver, but
-still read files to verify them. With 6,000 files the gap narrowed. See the
-[evaluation and reproduction steps](docs/evaluation.md) for both workloads,
-limitations and proposed improvements.
+cache as well as running SwiftPM. Warm restores avoided the resolver.
+In a separate 12-round comparison against v0.2.1, restoring and building
+after editing a Swift file fell from 1.631 s to 1.495 s with the new default.
+See the [measurements and reproduction steps](docs/evaluation.md) for
+larger graphs and the tradeoffs of `--incremental`.
 
 ## JSON interface
 
@@ -231,6 +268,11 @@ Use `--json-stats` in place of `--json` to add a `stats` object. It reports
 `reused_workspace`. For example, after a source eviction SwiftDepot can
 fetch a missing revision without running the resolver. Statistics stay
 out of the fingerprint.
+
+The development CLI also reports `stats.reused_tree_digests`. It counts
+private checkouts, the artifacts tree (even if empty) and the prebuilt tree,
+if present, whose contents were skipped on an incremental restore. A normal
+restore always reports zero.
 
 `stats.cache_status` gives the main reason for the work performed. A
 `workspace_hit` verifies in place and a `cache_hit` creates private copies.

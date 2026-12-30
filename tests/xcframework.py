@@ -138,7 +138,15 @@ let package = Package(name: "BinaryKit",
     repeated = json.loads(run(*cli, "--scratch", "second", "--offline", *selector))
     if not repeated["stats"]["reused_workspace"] or repeated["fingerprint"] != cold["fingerprint"]:
         raise SystemExit("Expected verification of the existing binary workspace")
-    for label, report in [("cold", cold), ("fresh", warm), ("repeat", repeated)]:
+    replay = [*cli, "--scratch", "second", "--offline", "--incremental", *selector]
+    for hits in (0, 2):
+        incremental = json.loads(run(*replay))
+        if (incremental["stats"]["reused_tree_digests"] != hits
+                or incremental["fingerprint"] != cold["fingerprint"]):
+            raise SystemExit("Expected reuse of both the checkout and downloaded XCFramework")
+    for label, report in [
+        ("cold", cold), ("fresh", warm), ("repeat", repeated), ("incremental", incremental)
+    ]:
         print(label, json.dumps(report["stats"], sort_keys=True))
     packages = Path(warm["packages_path"])
     state = json.loads((packages / "workspace-state.json").read_text())
@@ -171,6 +179,7 @@ let package = Package(name: "BinaryKit",
         raise SystemExit("Unexpected client output or modified lockfile")
     print("Built and ran Client with a restored XCFramework after disconnecting both origins")
     (framework / "Info.plist").write_text("edited")
+    run(*replay, failure="content changed")
     run(*cli, "--scratch", "second", "--offline", *selector, failure="content changed")
     print("Detected edited binary artifact")
 

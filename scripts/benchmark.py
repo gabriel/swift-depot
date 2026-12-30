@@ -43,7 +43,7 @@ def environment(home, remotes):
     return env
 
 
-def fixture(root, count, files):
+def fixture(root, count, files, executable=False):
     remotes = root / "remotes"
     remotes.mkdir()
     env = environment(root / "setup", remotes)
@@ -86,17 +86,21 @@ def fixture(root, count, files):
     client = root / "Client"
     sources = client / "Sources" / "Client"
     sources.mkdir(parents=True)
-    (sources / "Client.swift").write_text("import Kit0\n")
+    if executable:
+        (sources / "main.swift").write_text("import Kit0\nprint(Kit0.value0)\n")
+    else:
+        (sources / "Client.swift").write_text("import Kit0\n")
+    target = "executableTarget" if executable else "target"
     (client / "Package.swift").write_text(
         MANIFEST
         + f'let package = Package(name: "Client", dependencies: [{", ".join(dependencies)}], '
-        f'targets: [.target(name: "Client", dependencies: [{", ".join(products)}])])\n'
+        f'targets: [.{target}(name: "Client", dependencies: [{", ".join(products)}])])\n'
     )
     run(["swift", "package", "resolve"], client, env)
     return client, remotes
 
 
-def depot_args(binary, cache, path, jobs):
+def depot_args(binary, cache, path, jobs, *options):
     return [
         binary,
         "--cache",
@@ -106,6 +110,7 @@ def depot_args(binary, cache, path, jobs):
         "--jobs",
         str(jobs),
         "--json-stats",
+        *options,
         "package",
         ".",
     ]
@@ -136,12 +141,22 @@ def concurrent(root, client, remotes, binary, options):
     return elapsed, [r["stats"]["timings_us"] for r in reports]
 
 
+def check_revisions(path, client, original, pins):
+    expected = {pin["identity"]: pin["state"]["revision"] for pin in json.loads(original)["pins"]}
+    state = json.loads((path / "workspace-state.json").read_text())
+    actual = {
+        dep["packageRef"]["identity"]: dep["state"]["checkoutState"]["revision"]
+        for dep in state["object"]["dependencies"]
+    }
+    if len(actual) != pins or actual != expected or (client / "Package.resolved").read_bytes() != original:
+        raise SystemExit("Unexpected dependency revisions or changed lockfile")
+
+
 def measure(root, client, remotes, binary, pins, jobs, profiles):
     env = environment(root, remotes)
     lock = client / "Package.resolved"
     original = lock.read_bytes()
     times = []
-    expected = {pin["identity"]: pin["state"]["revision"] for pin in json.loads(original)["pins"]}
     for index, scratch in enumerate(["first", "fresh", "fresh"]):
         path = root / scratch
         if binary:
@@ -167,13 +182,7 @@ def measure(root, client, remotes, binary, pins, jobs, profiles):
                 raise SystemExit(f"Unexpected restore behavior: {stats}")
             profiles[index].append(stats["timings_us"])
             path = Path(report["packages_path"])
-        state = json.loads((path / "workspace-state.json").read_text())
-        actual = {
-            dep["packageRef"]["identity"]: dep["state"]["checkoutState"]["revision"]
-            for dep in state["object"]["dependencies"]
-        }
-        if len(actual) != pins or actual != expected or lock.read_bytes() != original:
-            raise SystemExit("Unexpected dependency revisions or changed lockfile")
+        check_revisions(path, client, original, pins)
         times.append(elapsed)
     return times
 

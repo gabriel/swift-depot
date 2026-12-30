@@ -8,7 +8,56 @@ and won both cold comparisons below.
 
 ## Performance
 
-The original comparison used a release build from [PR #3](https://github.com/gabriel/swift-depot/pull/3) on an Apple M2 Pro with
+### Incremental builds after v0.2.1
+
+On the M2 Pro described below, a warm standalone package spent most of
+its restore time starting the Swift driver. Checking the active compiler
+and reusing its last version output cut that stage from 141 ms to 6 ms.
+The default also streams files through a reusable 64 KiB buffer, uses the
+updated `sha2` implementation and checks local frameworks in parallel with
+the private workspace. The digest format stays the same.
+
+The table shows medians from 12 rounds with the published v0.2.1 binary
+and the development build. All columns use the same primed scratch path.
+The last column opts in to reusing previously verified tree digests.
+
+| Warm operation | v0.2.1 | Development default | With `--incremental` |
+| --- | ---: | ---: | ---: |
+| Toolchain lookup, 6 pins | 140.6 ms | 6.1 ms | 6.4 ms |
+| Restore, 6 pins × 100 files | 158 ms | 21 ms | 14 ms |
+| Restore, 12 pins × 500 files | 225 ms | 88 ms | 21 ms |
+| Restore and build unchanged client, 6 pins | 1.382 s | 1.233 s | 1.235 s |
+| Restore and build after one source edit, 6 pins | 1.631 s | 1.495 s | 1.517 s |
+
+Toolchain lookup is included in restore time. Each total is the median of
+paired restore and build times. The native build dominated the small
+fixture. Skipping content reads saved time during restore, but the default
+had slightly lower median totals in both build tests. Start with the default
+and measure your own end-to-end build, especially for small graphs.
+
+To repeat the comparison, set `BASELINE` to the extracted
+[v0.2.1 executable](https://github.com/gabriel/swift-depot/releases/tag/v0.2.1).
+Omit `--baseline` to compare the development modes alone.
+
+```sh
+mise exec -- cargo build --locked --release
+python3 scripts/benchmark_incremental.py --baseline "$BASELINE" --runs 12 --build
+python3 scripts/benchmark_incremental.py --baseline "$BASELINE" --runs 12 --pins 12 --files 500
+```
+
+The script creates local Git remotes, resolves the lockfile, then lets the
+baseline fill a single cache. After warm-up it cycles through all six orders.
+Each restore runs offline in a new process. The script checks the original
+graph ID, fingerprint, revisions, lockfile, package path and reuse counters.
+With `--build` it runs `swift build --force-resolved-versions` directly on
+the restored path. It runs the client outside the timed interval to check
+the result, including after each edit to `main.swift`. CI checks the behavior
+without imposing a timing threshold.
+
+### SwiftPM comparison
+
+The comparison used the development CLI in release mode with full content
+checks on an Apple M2 Pro with
 32 GiB RAM, APFS, macOS 27.3, Xcode 27.3, Swift 6.4.4, Git 2.55.0 and
 Rust 1.100.0. Run the following from the repository root with Python 3 and
 the development toolchain installed.
@@ -24,18 +73,17 @@ native SwiftPM for that row. Positive values mean more time spent.
 
 | Workload | State | SwiftDepot | SwiftPM | Difference |
 | --- | --- | ---: | ---: | ---: |
-| 6 pins × 100 files | Empty caches | 1.344 s | 1.299 s | +3% |
-| | Warm caches, new workspace | 0.221 s | 0.491 s | −55% |
-| | Warm caches, same workspace | 0.149 s | 0.282 s | −47% |
-| 12 pins × 500 files | Empty caches | 2.964 s | 2.742 s | +8% |
-| | Warm caches, new workspace | 0.765 s | 1.078 s | −29% |
-| | Warm caches, same workspace | 0.236 s | 0.291 s | −19% |
+| 6 pins × 100 files | Empty caches | 1.368 s | 1.261 s | +8% |
+| | Warm caches, new workspace | 0.087 s | 0.475 s | −82% |
+| | Warm caches, same workspace | 0.020 s | 0.282 s | −93% |
+| 12 pins × 500 files | Empty caches | 2.798 s | 2.529 s | +11% |
+| | Warm caches, new workspace | 0.605 s | 1.076 s | −44% |
+| | Warm caches, same workspace | 0.085 s | 0.287 s | −70% |
 
-The smaller workload's first-restore times overlapped (SwiftDepot
-1.334–1.420 s and SwiftPM 1.248–1.510 s). The small cold difference may vary
-from run to run. The warm gap shrank on the larger fixture. Copy-on-write
-can save data blocks, but traversing directories,
-creating files and reading every verified byte still costs time.
+Empty caches cost an additional 107–269 ms in these trials. On the larger
+fixture, creating private copies was the most expensive part of a fresh
+warm restore. Copy-on-write can save data blocks, but traversing
+directories, creating files and reading every verified byte still costs time.
 
 ### What the comparison measures
 
@@ -96,9 +144,9 @@ python3 scripts/benchmark.py --runs 3 --pins 12 --files 500 --jobs 6 --worktrees
 python3 tests/xcframework.py target/release/swiftdepot --payload-mib 64
 ```
 
-The following observations come from three trials per workload on the same
-M2 Pro under heavy concurrent load. Treat them as examples of interpreting
-the counters. The host load differed from the original comparison above.
+The following earlier observations predate the incremental improvements.
+They come from three trials per workload on the same M2 Pro under heavy
+concurrent load. Treat them as examples of interpreting the counters.
 
 | Workload | Observation | What to try |
 | --- | --- | --- |
@@ -112,6 +160,35 @@ lookup, lock acquisition, Git fetch and checkout, tree copies, hashing and
 native resolution. Process startup, graph parsing and miscellaneous file
 operations also contribute to elapsed time. Keep the six-worker default
 until measurements on your own runners support changing it.
+
+### What an incremental restore verifies
+
+The version hint lives in `<cache>/.swiftdepot-swift-version`. For the
+system Swift launcher, `xcrun --find swift` selects the current compiler on
+each invocation. The hint binds the exact version output to the selected
+driver and frontend, their file metadata, host version, architecture and
+SDK settings. A miss runs `swift --version` and checks the selection again
+before recording a result. A wrapper, a custom toolchain or a driver
+override bypasses the hint. Xcode projects keep their existing lookup via
+`xcode-select` and the selected Xcode's version property list.
+
+With `--incremental`, SwiftDepot records a small set of digests in
+`<scratch>/<graph_id>.verified` under the private workspace lock. Each
+entry binds the expected content digest to sorted paths, symlink targets
+and file metadata. The scan includes device, inode, size, mode and
+nanosecond modification and change times. As in a normal restore, it
+ignores empty directories and Git's mutable index.
+
+- The first run performs full verification. Subsequent runs still validate
+  workspace records, locked pins and symlink containment. Missing or changed
+  entries trigger a full check of the affected tree.
+- A metadata match assumes a trusted local filesystem whose file identities
+  and change times reliably distinguish edits. Use the default if another
+  writer can preserve or roll back this information.
+- Neither hint changes the graph ID, receipt format or fingerprint. Both
+  are disposable and replaced atomically. Deleting them only costs a fresh
+  probe or a full verification. The counters in `--json-stats` include the
+  time spent scanning metadata in `timings_us.verification`.
 
 ### Binary integration test
 

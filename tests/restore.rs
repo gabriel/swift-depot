@@ -539,3 +539,9 @@ mod git;
 mod local;
 #[path = "restore/prebuilt.rs"]
 mod prebuilt;
+
+#[path = "restore/toolchain.rs"]
+mod toolchain;
+
+#[path = "restore/incremental.rs"]
+mod incremental;

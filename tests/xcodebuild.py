@@ -38,6 +38,37 @@ state["object"]["artifacts"] = [{
     "targetName": "Kit",
 }]
 failure = os.getenv("FIXTURE_FAILURE")
+if "FIXTURE_PREBUILT" in os.environ:
+    library = root / "prebuilts/kit/1.0.0/swift-macos-MacroSupport"
+    library.mkdir(parents=True)
+    (library / "libMacroSupport.a").write_text(os.environ["FIXTURE_PREBUILT"])
+    item = {
+        "checkoutPath": str(root / "checkouts/Kit"),
+        "cModules": [],
+        "identity": "kit",
+        "includePath": ["Sources/Kit"],
+        "libraryName": "MacroSupport",
+        "path": str(library),
+        "products": ["Kit"],
+        "version": "1.0.0",
+    }
+    state["object"]["prebuilts"] = [item]
+    if failure == "prebuilt-path":
+        item["path"] = str(binary)
+    elif failure == "prebuilt-traversal":
+        item["path"] = str(library / ".." / library.name)
+    elif failure == "prebuilt-version":
+        item["version"] = "2.0.0"
+    elif failure == "prebuilt-checkout":
+        item["checkoutPath"] = str(root / "checkouts")
+    elif failure == "prebuilt-include":
+        item["includePath"] = ["../Kit/Sources"]
+    elif failure == "prebuilt-pin":
+        item["identity"] = "other"
+    elif failure == "prebuilt-layout":
+        item["unknownPath"] = "/tmp/unsupported"
+    elif failure == "prebuilt-link":
+        (library / "outside").symlink_to(path)
 if "FIXTURE_LOCAL" in os.environ:
     local = Path(sys.argv[sys.argv.index("-project") + 1]).resolve().parent / "Helper"
     owner = {"kind": "fileSystem", "name": "Helper", "identity": "helper", "location": str(local)}

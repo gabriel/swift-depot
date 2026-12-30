@@ -2,6 +2,7 @@ mod cache;
 mod pins;
 mod store;
 mod swiftpm;
+mod timing;
 mod workspace;
 
 use anyhow::{Context, Result, ensure};
@@ -12,8 +13,8 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use store::{copy_tree, digest, lock, verify};
 use swiftpm::{Graph, Input};
+use timing::Timings;
 
 /// Restore locked Swift dependencies. Prints the private package directory by default.
 #[derive(Parser)]
@@ -67,9 +68,22 @@ struct RestoreReport {
 #[derive(Default, Serialize)]
 struct RestoreStats {
     elapsed_ms: u128,
+    timings_us: Timings,
+    cache_status: CacheStatus,
     fetched_pins: usize,
     native_resolution: bool,
     reused_workspace: bool,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CacheStatus {
+    #[default]
+    CacheHit,
+    WorkspaceHit,
+    MissingGraph,
+    MissingSources,
+    MissingArtifacts,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -109,16 +123,18 @@ impl Receipt {
         ))
     }
 
-    fn verify_sources(&self, graph: &Graph, dir: &Path) -> Result<()> {
+    fn verify_sources(&self, graph: &Graph, dir: &Path, timing: &Timings) -> Result<()> {
         ensure!(self.sources.len() == graph.pins.len(), "wrong source count");
         graph
             .pins
             .par_iter()
             .zip(&self.sources)
-            .try_for_each(|(pin, hash)| verify(&dir.join("checkouts").join(pin.name()), hash))
+            .try_for_each(|(pin, hash)| {
+                timing.verify(&dir.join("checkouts").join(pin.name()), hash)
+            })
     }
 
-    fn verify_workspace(&self, graph: &Graph, dir: &Path) -> Result<()> {
+    fn verify_workspace(&self, graph: &Graph, dir: &Path, timing: &Timings) -> Result<()> {
         ensure!(
             dir.symlink_metadata()?.is_dir() && dir.join("checkouts").symlink_metadata()?.is_dir(),
             "expected private package directories"
@@ -128,8 +144,8 @@ impl Receipt {
             "artifact records changed"
         );
         let (sources, artifacts) = rayon::join(
-            || self.verify_sources(graph, dir),
-            || verify(&dir.join("artifacts"), &self.artifact_hash),
+            || self.verify_sources(graph, dir, timing),
+            || timing.verify(&dir.join("artifacts"), &self.artifact_hash),
         );
         sources?;
         artifacts
@@ -144,18 +160,18 @@ impl Receipt {
         Ok(cache.join("artifacts").join(&self.artifact_hash))
     }
 
-    fn publish(&self, cache: &Path, dir: &Path, path: &Path) -> Result<()> {
+    fn publish(&self, cache: &Path, dir: &Path, path: &Path, timing: &Timings) -> Result<()> {
         let objects = cache.join("artifacts");
         let object = self.artifact_store(cache)?;
-        let _lock = lock(&object.with_extension("lock"))?;
+        let _lock = timing.lock(&object.with_extension("lock"))?;
         if !object.try_exists()? {
             let staging = tempfile::tempdir_in(&objects)?;
             let tree = staging.path().join("tree");
-            copy_tree(&dir.join("artifacts"), &tree)?;
-            verify(&tree, &self.artifact_hash)?;
+            timing.copy_tree(&dir.join("artifacts"), &tree)?;
+            timing.verify(&tree, &self.artifact_hash)?;
             fs::rename(tree, object)?;
         } else {
-            verify(&object, &self.artifact_hash)?;
+            timing.verify(&object, &self.artifact_hash)?;
         }
         if !path.try_exists()? {
             let temp = tempfile::NamedTempFile::new_in(cache)?;
@@ -173,12 +189,15 @@ impl Args {
         graph: &Graph,
         stats: &mut RestoreStats,
     ) -> Result<RestoreReport> {
+        let timing = &stats.timings_us;
         let scratch = self
             .scratch
             .as_ref()
             .context("--scratch is required for restores")?;
         fs::create_dir_all(&self.cache)?;
-        let _reader = cache::guard(&self.cache, false)?;
+        let _reader = timing
+            .lock_wait
+            .measure(|| cache::guard(&self.cache, false))?;
         fs::create_dir_all(scratch)?;
         let scratch = scratch.canonicalize()?;
         for subdir in ["graphs", "sources", "artifacts"] {
@@ -195,7 +214,7 @@ impl Args {
             );
         }
         let destination = scratch.join(&graph.id);
-        let _local = lock(&destination.with_extension("lock"))?;
+        let _local = timing.lock(&destination.with_extension("lock"))?;
         let path = self
             .cache
             .join("graphs")
@@ -216,7 +235,7 @@ impl Args {
                 ensure!(cached.is_some(), "no validated graph in offline mode");
                 anyhow::bail!("missing binary artifacts in offline mode");
             }
-            let writer = lock(&path.with_extension("lock"))?;
+            let writer = timing.lock(&path.with_extension("lock"))?;
             cached = Receipt::load(&path)?;
             // Another process may have filled the cache while we waited.
             // Let all waiting worktrees copy it concurrently in that case.
@@ -225,9 +244,15 @@ impl Args {
             None
         };
         stats.reused_workspace = existing;
+        stats.cache_status = match (&cached, &writer, existing) {
+            (None, _, _) => CacheStatus::MissingGraph,
+            (_, Some(_), _) => CacheStatus::MissingArtifacts,
+            (_, _, true) => CacheStatus::WorkspaceHit,
+            _ => CacheStatus::CacheHit,
+        };
         let verify_existing = |receipt: &Receipt| -> Result<RestoreReport> {
             receipt
-                .verify_workspace(graph, &destination)
+                .verify_workspace(graph, &destination, timing)
                 .with_context(|| format!("move {} aside and retry", destination.display()))?;
             eprintln!("swiftdepot: verified existing workspace");
             receipt.report(graph, destination.clone())
@@ -245,11 +270,19 @@ impl Args {
             .pins
             .par_iter()
             .map(|pin| {
-                pin.install(&self.cache.join("sources"), &checkouts, self.offline)
-                    .with_context(|| format!("installing {}", pin.identity))
+                pin.install(
+                    &self.cache.join("sources"),
+                    &checkouts,
+                    self.offline,
+                    timing,
+                )
+                .with_context(|| format!("installing {}", pin.identity))
             })
             .collect::<Result<Vec<_>>>()?;
         stats.fetched_pins = installed.iter().filter(|pin| pin.fetched).count();
+        if stats.fetched_pins > 0 && writer.is_none() {
+            stats.cache_status = CacheStatus::MissingSources;
+        }
         let sources = installed
             .into_iter()
             .map(|pin| pin.digest)
@@ -262,10 +295,12 @@ impl Args {
                     "source cache disagrees with validated graph"
                 );
                 let object = receipt.artifact_store(&self.cache)?;
-                copy_tree(&object, &artifacts)?;
-                verify(&artifacts, &receipt.artifact_hash).with_context(|| {
-                    format!("invalid artifact cache entry {}", object.display())
-                })?;
+                timing.copy_tree(&object, &artifacts)?;
+                timing
+                    .verify(&artifacts, &receipt.artifact_hash)
+                    .with_context(|| {
+                        format!("invalid artifact cache entry {}", object.display())
+                    })?;
                 eprintln!("swiftdepot: restored validated graph");
                 receipt
             }
@@ -274,12 +309,12 @@ impl Args {
                 fs::create_dir(&artifacts)?;
                 graph.write_state(dir, dir, &[])?;
                 stats.native_resolution = true;
-                input.resolve(dir)?;
+                timing.native_resolution.measure(|| input.resolve(dir))?;
                 graph.unchanged()?;
                 let resolved = Receipt {
                     sources,
                     artifacts: graph.read_state(dir)?,
-                    artifact_hash: digest(&artifacts)?,
+                    artifact_hash: timing.digest(&artifacts)?,
                 };
                 if let Some(previous) = previous {
                     ensure!(
@@ -287,8 +322,8 @@ impl Args {
                         "restored artifacts disagree with validated graph"
                     );
                 }
-                resolved.verify_sources(graph, dir)?;
-                resolved.publish(&self.cache, dir, &path)?;
+                resolved.verify_sources(graph, dir, timing)?;
+                resolved.publish(&self.cache, dir, &path, timing)?;
                 drop(writer);
                 resolved
             }
@@ -319,8 +354,8 @@ fn main() -> Result<()> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(args.jobs as usize)
         .build_global()?;
-    let graph = input.graph()?;
     let mut stats = RestoreStats::default();
+    let graph = input.graph(&stats.timings_us)?;
     let mut report = args.restore(input, &graph, &mut stats)?;
     graph.unchanged()?;
     let elapsed = start.elapsed();

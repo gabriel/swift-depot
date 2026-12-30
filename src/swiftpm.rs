@@ -3,6 +3,7 @@
 //! gets to evaluate manifests and supply verified binary artifact records.
 use crate::pins::{self, Pin};
 use crate::store::{key, run};
+use crate::timing::Timings;
 use crate::workspace;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
@@ -90,7 +91,7 @@ fn selected_xcode() -> Option<Vec<u8>> {
 }
 
 impl Input {
-    pub fn graph(&self) -> Result<Graph> {
+    pub fn graph(&self, timing: &Timings) -> Result<Graph> {
         let (manifest, lockfile, scheme, version) = match self {
             Self::Xcode { project, scheme } => (
                 if workspace::is_workspace(project) {
@@ -104,13 +105,15 @@ impl Input {
                     project.join("project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
                 },
                 scheme.as_str(),
-                selected_xcode().map_or_else(|| version("xcodebuild", "-version"), Ok)?,
+                timing.toolchain.measure(|| {
+                    selected_xcode().map_or_else(|| version("xcodebuild", "-version"), Ok)
+                })?,
             ),
             Self::Package { directory } => (
                 directory.join("Package.swift"),
                 directory.join("Package.resolved"),
                 "",
-                version("swift", "--version")?,
+                timing.toolchain.measure(|| version("swift", "--version"))?,
             ),
         };
         let root = lockfile.parent().unwrap();

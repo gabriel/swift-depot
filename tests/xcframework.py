@@ -16,7 +16,7 @@ WORKSPACE = "Example.xcworkspace"
 PROJECT = Path(__file__).parent / "fixtures/Binary.pbxproj"
 
 
-def fixture(root, binary):
+def fixture(root, binary, payload_mib):
     repo = root / "BinaryKit"
     home = root / "home"
     cache = home / "Library/Caches/org.swift.swiftpm/artifacts"
@@ -47,7 +47,10 @@ def fixture(root, binary):
     (root / "Headers").mkdir()
     (root / "Headers/Answer.h").write_text("int answer(void);\n")
     (root / "Headers/module.modulemap").write_text('module Answer { header "Answer.h" export * }\n')
-    (root / "answer.c").write_text("int answer(void) { return 42; }\n")
+    source = "int answer(void) { return 42; }\n"
+    if payload_mib:
+        source += f"const unsigned char payload[{payload_mib} * 1024 * 1024] = {{42}};\n"
+    (root / "answer.c").write_text(source)
     run("xcrun", "clang", "-mmacosx-version-min=15.0", "-c", "answer.c", "-o", "answer.o")
     run("xcrun", "libtool", "-static", "-o", "libAnswer.a", "answer.o")
     run(
@@ -132,6 +135,11 @@ let package = Package(name: "BinaryKit",
         or warm["stats"]["fetched_pins"]
     ):
         raise SystemExit("Expected a private offline copy of the verified graph")
+    repeated = json.loads(run(*cli, "--scratch", "second", "--offline", *selector))
+    if not repeated["stats"]["reused_workspace"] or repeated["fingerprint"] != cold["fingerprint"]:
+        raise SystemExit("Expected verification of the existing binary workspace")
+    for label, report in [("cold", cold), ("fresh", warm), ("repeat", repeated)]:
+        print(label, json.dumps(report["stats"], sort_keys=True))
     packages = Path(warm["packages_path"])
     state = json.loads((packages / "workspace-state.json").read_text())
     (artifact,) = state["object"]["artifacts"]
@@ -142,6 +150,9 @@ let package = Package(name: "BinaryKit",
         or not framework.is_dir()
     ):
         raise SystemExit("Expected a verified XCFramework under the new workspace")
+    library = next(framework.rglob("libAnswer.a"))
+    if library.stat().st_size < payload_mib * 1024 * 1024:
+        raise SystemExit("Missing XCFramework payload")
     run(
         "xcodebuild",
         "-workspace",
@@ -167,5 +178,11 @@ let package = Package(name: "BinaryKit",
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument(
+        "--payload-mib", type=int, default=0, help="extra library data for profiling"
+    )
+    args = parser.parse_args()
+    if args.payload_mib < 0:
+        parser.error("Payload size must be nonnegative")
     with tempfile.TemporaryDirectory(prefix="SwiftDepot binary ") as tmp:
-        fixture(Path(tmp).resolve(), parser.parse_args().binary.resolve())
+        fixture(Path(tmp).resolve(), args.binary.resolve(), args.payload_mib)

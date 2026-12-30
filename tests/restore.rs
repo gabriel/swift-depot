@@ -190,27 +190,49 @@ fn optional_stats_distinguish_resolution_fetches_and_workspace_reuse() {
     };
     let cold = restore("first", false);
     let cache = fixture.root.path().join("cache");
-    let check = |result: Value, fetched: u64, resolved: bool, reused: bool| {
+    let check = |result: Value, fetched: u64, resolved: bool, reused: bool, status: &str| {
         let stats = &result["stats"];
         assert!(stats["elapsed_ms"].is_u64());
+        assert_eq!(stats["cache_status"], status);
+        let timings = &stats["timings_us"];
+        for phase in [
+            "toolchain",
+            "git",
+            "lock_wait",
+            "copy",
+            "verification",
+            "native_resolution",
+        ] {
+            assert!(timings[phase].is_u64(), "{phase}");
+        }
+        assert_eq!(timings["git"] == 0, fetched == 0);
+        assert_eq!(timings["native_resolution"] == 0, !resolved);
+        assert_eq!(timings["copy"] == 0, reused && !resolved);
+        assert!(timings["verification"].as_u64().unwrap() > 0);
         assert_eq!(stats["fetched_pins"], fetched);
         assert_eq!(stats["native_resolution"], resolved);
         assert_eq!(stats["reused_workspace"], reused);
         assert_eq!(result["fingerprint"], cold["fingerprint"]);
     };
-    check(cold.clone(), 1, true, false);
-    check(restore("second", true), 0, false, false);
-    check(restore("second", true), 0, false, true);
+    check(cold.clone(), 1, true, false, "missing_graph");
+    check(restore("second", true), 0, false, false, "cache_hit");
+    check(restore("second", true), 0, false, true, "workspace_hit");
     fs::remove_dir_all(cache.join("sources")).unwrap();
-    check(restore("third", false), 1, false, false);
+    check(restore("third", false), 1, false, false, "missing_sources");
     fs::remove_dir_all(cache.join("artifacts")).unwrap();
     fail(
         &mut fixture.xcode("fourth", true),
         "missing binary artifacts",
     );
-    check(restore("fourth", false), 0, true, false);
+    check(
+        restore("fourth", false),
+        0,
+        true,
+        false,
+        "missing_artifacts",
+    );
     fs::remove_dir_all(cache.join("graphs")).unwrap();
-    check(restore("first", false), 0, true, true);
+    check(restore("first", false), 0, true, true, "missing_graph");
 }
 
 #[test]

@@ -17,14 +17,14 @@ use std::process::Command;
 
 #[derive(Subcommand)]
 pub enum Input {
-    /// Restore the shared Package.resolved of an .xcodeproj or .xcworkspace.
+    /// Restore an .xcodeproj or .xcworkspace using its shared or sole local package lock.
     Xcode {
         #[arg(value_name = "PROJECT_OR_WORKSPACE")]
         project: PathBuf,
         #[arg(long)]
         scheme: String,
     },
-    /// Restore a standalone Package.swift with a sibling Package.resolved.
+    /// Restore a standalone Package.swift using its sibling Package.resolved, if present.
     Package {
         directory: PathBuf,
         /// Also track a local dependency relative to the package directory. Repeat for each path.
@@ -46,7 +46,66 @@ pub struct Graph {
     additional_inputs: Vec<String>,
     local_paths: Vec<PathBuf>,
     pub locals: Packages,
-    resolved: (PathBuf, Vec<u8>),
+    resolved: Lockfile,
+}
+
+// An absent lockfile is a candidate *zero-pin* graph. The normal locked
+// resolver and workspace validation still have to confirm that claim.
+// Never run an unlocked resolver or write into the caller's project here.
+#[derive(PartialEq)]
+struct Lockfile {
+    primary: PathBuf,
+    source: Option<PathBuf>,
+    bytes: Vec<u8>,
+}
+
+impl Lockfile {
+    fn read(primary: &Path, local: Option<PathBuf>) -> Result<Self> {
+        for path in std::iter::once(primary).chain(local.as_deref()) {
+            let root = path.parent().context("missing lockfile directory")?;
+            ensure!(
+                !root.join("configuration/mirrors.json").try_exists()?
+                    && !root
+                        .join(".swiftpm/configuration/mirrors.json")
+                        .try_exists()?,
+                "SwiftPM mirrors require native resolution"
+            );
+            let bytes = match fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+                    continue;
+                }
+                Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+            };
+            return Ok(Self {
+                primary: primary.to_owned(),
+                source: Some(path.to_owned()),
+                bytes,
+            });
+        }
+        Ok(Self {
+            primary: primary.to_owned(),
+            source: None,
+            bytes: Vec::new(),
+        })
+    }
+
+    fn pins(&self) -> Result<Vec<Pin>> {
+        match &self.source {
+            None => Ok(vec![]),
+            Some(path) => {
+                pins::parse(&self.bytes).with_context(|| format!("reading {}", path.display()))
+            }
+        }
+    }
+}
+
+fn local_lockfile(manifest: &Path, locals: &Packages) -> Option<PathBuf> {
+    if manifest.ends_with("Package.swift") {
+        None
+    } else {
+        locals.sole_lockfile()
+    }
 }
 
 // SwiftPM can prefer a sibling Package@swift-<version>.swift. Track every
@@ -139,24 +198,16 @@ impl Input {
                 timing.toolchain.measure(|| toolchain::swift(cache))?,
             ),
         };
-        let root = lockfile.parent().unwrap();
         let user = PathBuf::from(env::var_os("HOME").context("missing HOME")?);
         ensure!(
             env::var_os("SWIFTPM_MIRROR_CONFIG").is_none()
-                && !root.join("configuration/mirrors.json").try_exists()?
-                && !root
-                    .join(".swiftpm/configuration/mirrors.json")
-                    .try_exists()?
                 && !user
                     .join(".swiftpm/configuration/mirrors.json")
                     .try_exists()?,
             "SwiftPM mirrors require native resolution"
         );
-        let resolved =
-            fs::read(&lockfile).with_context(|| format!("reading {}", lockfile.display()))?;
         let bytes =
             fs::read(&manifest).with_context(|| format!("reading {}", manifest.display()))?;
-        let pins = pins::parse(&resolved)?;
         let mut local_paths = match self {
             Self::Package { local_packages, .. } => local_packages.clone(),
             Self::Xcode { .. } => vec![],
@@ -164,16 +215,25 @@ impl Input {
         local_paths.sort_unstable();
         local_paths.dedup();
         let (additional_inputs, locals) = additional_inputs(&manifest, &bytes, &local_paths)?;
+        let resolved = Lockfile::read(&lockfile, local_lockfile(&manifest, &locals))?;
+        let pins = resolved.pins()?;
         let toolchains = env::var_os("TOOLCHAINS").unwrap_or_default();
         let mut inputs: Vec<&[u8]> = vec![
             b"graph-v2",
             &bytes,
-            &resolved,
+            &resolved.bytes,
             scheme.as_bytes(),
             &version,
             env::consts::ARCH.as_bytes(),
             toolchains.as_encoded_bytes(),
         ];
+        // Preserve existing graph IDs for explicit locks. A change in the
+        // source of truth requires native revalidation, even for equal pins.
+        match &resolved.source {
+            None => inputs.push(b"no-lockfile"),
+            Some(path) if path != &lockfile => inputs.push(b"local-package-lockfile"),
+            _ => (),
+        }
         // Key changes to the on-disk checkout layout separately from old receipts.
         inputs.extend(additional_inputs.iter().map(String::as_bytes));
         Ok(Graph {
@@ -183,7 +243,7 @@ impl Input {
             additional_inputs,
             local_paths,
             locals,
-            resolved: (lockfile, resolved),
+            resolved,
         })
     }
 
@@ -228,13 +288,18 @@ impl Input {
 
 impl Graph {
     pub fn unchanged(&self) -> Result<()> {
-        for (file, expected) in [&self.manifest, &self.resolved] {
-            ensure!(
-                fs::read(file)? == *expected,
-                "{} changed during restore",
-                file.display()
-            );
-        }
+        ensure!(
+            fs::read(&self.manifest.0)? == self.manifest.1,
+            "{} changed during restore",
+            self.manifest.0.display()
+        );
+        ensure!(
+            Lockfile::read(
+                &self.resolved.primary,
+                local_lockfile(&self.manifest.0, &self.locals)
+            )? == self.resolved,
+            "Package.resolved changed during restore"
+        );
         let (inputs, locals) =
             additional_inputs(&self.manifest.0, &self.manifest.1, &self.local_paths)?;
         ensure!(
@@ -349,11 +414,11 @@ impl Graph {
         // entire reconstructed state so unknown records cannot hide a pin.
         let mut local_dependencies = Vec::new();
         for dependency in actual["object"]["dependencies"]
-            .as_array()
+            .as_array_mut()
             .context("missing SwiftPM dependencies")?
         {
             if dependency["state"]["name"] == "fileSystem" {
-                let index = self.locals.index(&dependency["packageRef"])?;
+                let index = self.locals.dependency_index(dependency)?;
                 ensure!(
                     !local_dependencies.contains(&index),
                     "duplicate local dependency"
@@ -424,7 +489,7 @@ fn versioned_manifests_are_rechecked_during_restore() {
         additional_inputs: vec![],
         local_paths: vec![],
         locals: Packages::default(),
-        resolved: (lock, vec![]),
+        resolved: Lockfile::read(&lock, None).unwrap(),
     };
     fs::write(root.path().join("README.swift"), "").unwrap();
     graph.unchanged().unwrap();

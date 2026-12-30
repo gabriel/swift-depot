@@ -98,6 +98,9 @@ if "FIXTURE_LOCAL" in os.environ:
     })
 if failure == "project":
     Path("App.xcodeproj/project.pbxproj").write_text("changed during resolution")
+elif failure == "new-shared-lock":
+    lock = Path("App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+    lock.write_bytes(Path("Core/Package.resolved").read_bytes())
 elif failure == "revision":
     dependency["state"]["checkoutState"]["revision"] = "0" * 40
 elif failure == "escaped":

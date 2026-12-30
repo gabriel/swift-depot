@@ -4,7 +4,7 @@
 [![macOS tests and packaging](https://github.com/gabriel/swift-depot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gabriel/swift-depot/actions/workflows/ci.yml)
 
 SwiftDepot is a **shared dependency cache for Xcode and Swift Package Manager**
-on macOS. This Rust CLI reads `Package.resolved`, restores the pinned Git
+on macOS. This Rust CLI reads package locks, restores the pinned Git
 revisions and any remote binary artifacts discovered by the native resolver,
 and prints a private package directory for your build.
 
@@ -77,7 +77,7 @@ Check the exit status before passing the path to your build.
 
 ### Xcode project
 
-SwiftDepot reads the shared lockfile at
+SwiftDepot prefers the shared lockfile at
 `MyApp.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`.
 Use the same project and scheme for the restore and the build.
 
@@ -89,6 +89,21 @@ xcodebuild -project MyApp.xcodeproj -scheme MyApp \
   -clonedSourcePackagesDirPath "$packages" \
   -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates build
 ```
+
+#### Project Kit and local packages
+
+A [Project Kit](https://github.com/gabriel/project-kit) app can have one local
+Swift package in `Core/`. If the shared Xcode lockfile is absent, SwiftDepot
+uses that package's `Package.resolved`. It discovers the package through
+the project reference, so other directory names work too. A shared lockfile
+always wins. An invalid lockfile stops the restore.
+
+A local-only app can have no lockfile at all. SwiftDepot asks the locked
+native resolver to verify that there are no Git pins, then caches the
+verified graph. It never creates an empty lockfile, merges independent
+lockfiles or selects versions. If the project needs new remote pins, resolve
+them with Xcode or SwiftPM first. For multiple local packages with external
+dependencies, use a shared Xcode lockfile. The same rules apply to workspaces.
 
 ### Xcode workspace
 
@@ -114,7 +129,8 @@ packages declared inside the referenced projects are supported.
 
 ### Standalone Swift package
 
-Run from the directory containing `Package.swift` and `Package.resolved`.
+Run from the directory containing `Package.swift`. A sibling
+`Package.resolved` is required when the package needs remote pins.
 
 ```sh
 set -eu

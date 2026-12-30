@@ -1,4 +1,5 @@
-use crate::store::{copy_tree, digest, key, lock, run, verify};
+use crate::store::{key, run};
+use crate::timing::Timings;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -159,14 +160,20 @@ impl Pin {
         Ok(())
     }
 
-    pub fn install(&self, sources: &Path, checkouts: &Path, offline: bool) -> Result<Installed> {
+    pub fn install(
+        &self,
+        sources: &Path,
+        checkouts: &Path,
+        offline: bool,
+        timing: &Timings,
+    ) -> Result<Installed> {
         let revision = self.state.revision.as_str();
         let id = key(&[b"source", self.location.as_bytes(), revision.as_bytes()]);
         let entry = sources.join(&id);
         let mut fetched = false;
         if !entry.try_exists()? {
             ensure!(!offline, "missing source in offline mode");
-            let _lock = lock(&sources.join(format!("{id}.lock")))?;
+            let _lock = timing.lock(&sources.join(format!("{id}.lock")))?;
             if !entry.try_exists()? {
                 eprintln!(
                     "swiftdepot: fetching {} @ {}",
@@ -175,16 +182,17 @@ impl Pin {
                 );
                 let temp = tempfile::tempdir_in(sources)?;
                 let tree = temp.path().join("tree");
-                self.fetch(&tree)?;
+                timing.git.measure(|| self.fetch(&tree))?;
                 fetched = true;
-                fs::write(temp.path().join("sha256"), digest(&tree)?)?;
+                fs::write(temp.path().join("sha256"), timing.digest(&tree)?)?;
                 fs::rename(temp.path(), &entry)?;
             }
         }
         let expected = fs::read_to_string(entry.join("sha256"))?;
         let private = checkouts.join(self.name());
-        copy_tree(&entry.join("tree"), &private)?;
-        verify(&private, &expected)
+        timing.copy_tree(&entry.join("tree"), &private)?;
+        timing
+            .verify(&private, &expected)
             .with_context(|| format!("invalid cache entry {}", entry.display()))?;
         Ok(Installed {
             digest: expected,

@@ -8,7 +8,7 @@ and won both cold comparisons below.
 
 ## Performance
 
-Measurements from the release build at `a72120b` on an Apple M2 Pro with
+The original comparison used a release build from [PR #3](https://github.com/gabriel/swift-depot/pull/3) on an Apple M2 Pro with
 32 GiB RAM, APFS, macOS 27.3, Xcode 27.3, Swift 6.4.4, Git 2.55.0 and
 Rust 1.100.0. Run the following from the repository root with Python 3 and
 the development toolchain installed.
@@ -70,7 +70,7 @@ Include the cost of saving and restoring a CI cache before deciding to keep it.
 | Workspace integrity (`src/store.rs`) | Hashes cover paths, bytes, executable bits and relative symlink targets. Private copies isolate edits. | Empty directories and Git's mutable index are excluded. Git objects and configuration are included, so different Git storage representations can invalidate a receipt even for the same revision. |
 | Native boundary (`src/swiftpm.rs`) | The resolver owns manifest evaluation and remote archive checksums. The CLI now applies identical path checks before caching and replaying artifact records. | Workspace state is coupled to SwiftPM v7. A new layout should fail closed until tested. A local digest cannot authenticate a cache supplied by an untrusted writer. |
 | Concurrency (`src/main.rs`) | Locks guard each destination, graph fill, source and artifact. Processes waiting for a fill now release the graph lock before copying an already published result. | Each process owns its worker pool. Several simultaneous worktrees can still compete for disk bandwidth. Never clear a live cache. |
-| Integration and releases | Tests cover offline restores, corruption, failed publication, concurrent worktrees, cache eviction and a Swift build after removing the remote. CI also runs the archived executable against two packages. | CI simulates Xcode artifact records. A manual six-package macOS command-line project built with Xcode 27.3 and verified again after the build. That exercise used source packages only. |
+| Integration and releases | Tests cover offline restores, corruption, failed publication, concurrent worktrees, cache eviction and a Swift build after removing the remote. CI also runs the archived executable against two packages. | CI tests a generated XCFramework and a two-project workspace on the oldest and newest eligible Xcodes installed on the runner. The archive is seeded locally, so the test excludes HTTP and authentication. |
 
 The review reproduced a stale hit by adding `Package@swift-6.swift` with
 a different dependency to an already restored package. SwiftPM selected the
@@ -83,25 +83,77 @@ inside the workspace. The old reader could publish that record before the
 writer rejected it. Regression tests now require an offline miss after this
 failure, a linked state file, a bad checksum or mismatched pins.
 
-## Recommended next steps
+## Profiling restores
 
-1. **Cover real binary packages in CI.** Add a small owned XCFramework
-   fixture with a known checksum. Resolve it with real Xcode, remove access
-   to the origin, restore into another worktree and build. Exercise a bad
-   checksum and run the same fixture on the oldest supported and latest
-   toolchains. This tests the most fragile integration before adding formats.
-2. **Explain and manage disk use.** Start with a read-only report of graph
-   references, logical bytes, missing objects and the reason for a miss.
-   Follow with an explicit dry-run prune that respects active locks and
-   preserves shared objects and every private workspace. Account for APFS
-   block sharing when reporting potential savings.
-3. **Profile large restores.** Split toolchain lookup, lock wait, Git,
-   copying, native resolution and verification timings. Measure real
-   binary-heavy projects and simultaneous worktrees before changing the
-   worker default. Require corruption tests to keep passing for any faster
-   verification strategy.
-4. **Expand one input type at a time.** Start with shared
-   `.xcworkspace` lockfiles and multiple projects. Define which project
-   files and schemes invalidate the graph and test changes to each. Defer
-   registry dependencies and cross-machine caches until their provenance,
-   authentication and portability requirements are explicit.
+Use the current release build to reproduce the following experiments. The
+benchmark prints wall times in seconds and stage medians in milliseconds.
+Each individual CLI report uses `stats.elapsed_ms` and `stats.timings_us`.
+
+```sh
+mise exec -- cargo build --locked --release
+python3 scripts/benchmark.py --runs 3 --pins 12 --files 500 --jobs 6 --worktrees 3
+python3 tests/xcframework.py target/release/swiftdepot --payload-mib 64
+```
+
+The following observations come from three trials per workload on the same
+M2 Pro under heavy concurrent load. Treat them as examples of interpreting
+the counters. The host load differed from the original comparison above.
+
+| Workload | Observation | What to try |
+| --- | --- | --- |
+| 12 pins, 6,000 files, fresh warm-cache restore | Median wall time was 1.203 s. Workers spent a cumulative 4.003 s copying and 1.213 s hashing. | Compare `--jobs 1`, `--jobs 3` and `--jobs 6` on the same volume. Reuse scratch when possible to skip copying. |
+| Three simultaneous worktrees, empty shared cache | All three finished in a median 8.762 s. The longest cumulative lock wait per trial had a median of 6.808 s. Each trial fetched 12 pins in total and resolved once. | Populate the shared graph before launching dependent jobs if the wait is on their critical path. |
+| One XCFramework with a 64 MiB static library payload | Median internal elapsed time was 5.782 s cold, 520 ms for fresh offline scratch and 314 ms in place. On fresh scratch, verification took 484 ms and copying took 16 ms. | Check artifact size and storage throughput. Increasing the pin worker count cannot split a single artifact tree across workers. |
+
+Worker times accumulate across tasks. A summed copy time greater than wall
+time is expected when several copies overlap. The counters cover toolchain
+lookup, lock acquisition, Git fetch and checkout, tree copies, hashing and
+native resolution. Process startup, graph parsing and miscellaneous file
+operations also contribute to elapsed time. Keep the six-worker default
+until measurements on your own runners support changing it.
+
+### Binary integration test
+
+The test builds a C static library and packages it with
+`xcodebuild -create-xcframework`. It places the ZIP in a temporary SwiftPM
+download cache under a remote URL and creates a local Git repository. The
+first manifest has a deliberately wrong checksum. The test requires Xcode
+to reject it and SwiftDepot to leave no usable graph. A second manifest
+specifies the correct checksum. After native resolution, the test removes
+the Git remote and download cache, restores offline into a new scratch
+directory, builds the client, checks that it prints `42` and confirms an
+edit to the restored framework is detected. The optional payload pads the
+compiled library. The benchmark excludes compilation and ZIP creation.
+
+### Workspace invalidation
+
+For a shared `.xcworkspace`, the CLI reads the workspace lockfile and XML,
+follows project references through groups and hashes their project files
+and shared schemes. It also hashes workspace-level shared schemes. Sorting
+scheme filenames and using the XML reference order keeps equivalent
+relative checkouts independent of their absolute locations. Even inactive
+shared scheme edits invalidate the graph. Unsupported location kinds, a
+missing project, malformed XML and nested workspaces fail before fetching.
+Use native resolution for local packages or user-specific schemes.
+
+### Cache maintenance
+
+`cache inspect --json` reports schema version 1, graph receipts, source
+objects and artifact trees. The `graph_ids` on each object list its owners.
+Missing digests and absent artifact trees are reported per graph. Inspection
+reads metadata and source digest markers. A restore still checks contents.
+
+`cache prune` returns the same inventory with selection flags and
+`prunable_bytes`. Its `operation` is `dry_run` by default or `applied` after
+successful deletion. With `--apply`, the report describes the plan just
+executed. Inspect again for the remaining totals. Object sizes count
+logical file and symlink bytes once per cache entry. They exclude scratch
+copies, temporary files, lock files and filesystem overhead.
+
+Readers hold a shared directory lock throughout restore. Applying a prune
+requires an exclusive lock and checks for busy entry writers. Stop legacy
+clients before applying. The plan protects all source copies whose digest
+matches a retained receipt, even when their URL and revision keys differ.
+The CLI verifies all removal candidates first, removes selected receipts,
+then moves each unreferenced object aside before deleting it. An interrupted
+prune can leave orphaned objects. Preview again before retrying.

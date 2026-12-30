@@ -3,6 +3,8 @@
 //! gets to evaluate manifests and supply verified binary artifact records.
 use crate::pins::{self, Pin};
 use crate::store::{key, run};
+use crate::timing::Timings;
+use crate::workspace;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -13,8 +15,9 @@ use std::process::Command;
 
 #[derive(Subcommand)]
 pub enum Input {
-    /// Restore an Xcode project's shared Package.resolved.
+    /// Restore the shared Package.resolved of an .xcodeproj or .xcworkspace.
     Xcode {
+        #[arg(value_name = "PROJECT_OR_WORKSPACE")]
         project: PathBuf,
         #[arg(long)]
         scheme: String,
@@ -27,13 +30,16 @@ pub struct Graph {
     pub id: String,
     pub pins: Vec<Pin>,
     manifest: (PathBuf, Vec<u8>),
-    variants: Vec<String>,
+    additional_inputs: Vec<String>,
     resolved: (PathBuf, Vec<u8>),
 }
 
 // SwiftPM can prefer a sibling Package@swift-<version>.swift. Track every
 // candidate so SwiftPM still owns selection, including for future toolchains.
-fn manifest_variants(manifest: &Path) -> Result<Vec<String>> {
+fn additional_inputs(manifest: &Path, bytes: &[u8]) -> Result<Vec<String>> {
+    if manifest.ends_with("contents.xcworkspacedata") {
+        return workspace::inputs(manifest, bytes);
+    }
     let mut variants = Vec::new();
     if manifest.ends_with("Package.swift") {
         for entry in fs::read_dir(manifest.parent().unwrap())? {
@@ -85,19 +91,29 @@ fn selected_xcode() -> Option<Vec<u8>> {
 }
 
 impl Input {
-    pub fn graph(&self) -> Result<Graph> {
+    pub fn graph(&self, timing: &Timings) -> Result<Graph> {
         let (manifest, lockfile, scheme, version) = match self {
             Self::Xcode { project, scheme } => (
-                project.join("project.pbxproj"),
-                project.join("project.xcworkspace/xcshareddata/swiftpm/Package.resolved"),
+                if workspace::is_workspace(project) {
+                    project.join("contents.xcworkspacedata")
+                } else {
+                    project.join("project.pbxproj")
+                },
+                if workspace::is_workspace(project) {
+                    project.join("xcshareddata/swiftpm/Package.resolved")
+                } else {
+                    project.join("project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+                },
                 scheme.as_str(),
-                selected_xcode().map_or_else(|| version("xcodebuild", "-version"), Ok)?,
+                timing.toolchain.measure(|| {
+                    selected_xcode().map_or_else(|| version("xcodebuild", "-version"), Ok)
+                })?,
             ),
             Self::Package { directory } => (
                 directory.join("Package.swift"),
                 directory.join("Package.resolved"),
                 "",
-                version("swift", "--version")?,
+                timing.toolchain.measure(|| version("swift", "--version"))?,
             ),
         };
         let root = lockfile.parent().unwrap();
@@ -118,7 +134,7 @@ impl Input {
         let bytes =
             fs::read(&manifest).with_context(|| format!("reading {}", manifest.display()))?;
         let pins = pins::parse(&resolved)?;
-        let variants = manifest_variants(&manifest)?;
+        let additional_inputs = additional_inputs(&manifest, &bytes)?;
         let toolchains = env::var_os("TOOLCHAINS").unwrap_or_default();
         let mut inputs: Vec<&[u8]> = vec![
             b"graph",
@@ -130,12 +146,12 @@ impl Input {
             toolchains.as_encoded_bytes(),
         ];
         // Keep existing graph IDs for projects without versioned manifests.
-        inputs.extend(variants.iter().map(String::as_bytes));
+        inputs.extend(additional_inputs.iter().map(String::as_bytes));
         Ok(Graph {
             id: key(&inputs),
             pins,
             manifest: (manifest, bytes),
-            variants,
+            additional_inputs,
             resolved: (lockfile, resolved),
         })
     }
@@ -146,7 +162,11 @@ impl Input {
                 let derived = tempfile::tempdir_in(packages.parent().unwrap())?;
                 let mut xcode = Command::new("xcodebuild");
                 xcode
-                    .arg("-project")
+                    .arg(if workspace::is_workspace(project) {
+                        "-workspace"
+                    } else {
+                        "-project"
+                    })
                     .arg(project)
                     .arg("-scheme")
                     .arg(scheme)
@@ -183,8 +203,8 @@ impl Graph {
             );
         }
         ensure!(
-            manifest_variants(&self.manifest.0)? == self.variants,
-            "versioned Swift manifests changed during restore"
+            additional_inputs(&self.manifest.0, &self.manifest.1)? == self.additional_inputs,
+            "project, scheme or versioned manifest changed during restore"
         );
         Ok(())
     }
@@ -257,9 +277,23 @@ impl Graph {
                     && checksum.bytes().all(|b| b.is_ascii_hexdigit()),
                 "expected a verified remote SwiftPM artifact"
             );
-            let relative = path
-                .strip_prefix(workspace)
-                .context("artifact outside private workspace")?;
+            // Xcode may spell /private/var as /var. Reject traversal before
+            // resolving aliases, then enforce containment on the real path.
+            ensure!(
+                path.is_absolute() && !path.components().any(|c| c == Component::ParentDir),
+                "invalid relative artifact path: {}",
+                path.display()
+            );
+            let canonical;
+            let relative = match path.strip_prefix(workspace) {
+                Ok(relative) => relative,
+                Err(_) => {
+                    canonical = path.canonicalize().context("resolving artifact path")?;
+                    canonical
+                        .strip_prefix(workspace)
+                        .context("artifact outside private workspace")?
+                }
+            };
             Self::check_artifact(workspace, relative)?;
             record["path"] = json!(relative);
         }
@@ -287,7 +321,7 @@ fn versioned_manifests_are_rechecked_during_restore() {
         id: String::new(),
         pins: vec![],
         manifest: (file, vec![]),
-        variants: vec![],
+        additional_inputs: vec![],
         resolved: (lock, vec![]),
     };
     fs::write(root.path().join("README.swift"), "").unwrap();

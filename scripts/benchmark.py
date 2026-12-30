@@ -5,10 +5,12 @@ import argparse
 import json
 import os
 import random
+import shutil
 import statistics
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ORIGIN = "https://example.invalid/"
@@ -94,7 +96,47 @@ def fixture(root, count, files):
     return client, remotes
 
 
-def measure(root, client, remotes, binary, pins):
+def depot_args(binary, cache, path, jobs):
+    return [
+        binary,
+        "--cache",
+        cache,
+        "--scratch",
+        path,
+        "--jobs",
+        str(jobs),
+        "--json-stats",
+        "package",
+        ".",
+    ]
+
+
+def concurrent(root, client, remotes, binary, options):
+    # Start fresh processes against one empty cache and isolated client trees.
+    def prepare(index):
+        worktree = root / f"worktree-{index}"
+        shutil.copytree(client, worktree, ignore=shutil.ignore_patterns(".build", ".swiftpm"))
+        env = environment(worktree / "home", remotes)
+        args = depot_args(binary, root / "cache", worktree / "scratch", options.jobs)
+        return args, worktree, env
+
+    commands = [prepare(i) for i in range(options.worktrees)]
+    with ThreadPoolExecutor(max_workers=options.worktrees) as pool:
+        start = time.perf_counter()
+        results = list(pool.map(lambda command: run(*command), commands))
+        elapsed = time.perf_counter() - start
+    reports = [json.loads(stdout) for _, stdout in results]
+    if (
+        len({r["fingerprint"] for r in reports}) != 1
+        or len({r["packages_path"] for r in reports}) != options.worktrees
+        or sum(r["stats"]["fetched_pins"] for r in reports) != options.pins
+        or sum(r["stats"]["native_resolution"] for r in reports) != 1
+    ):
+        raise SystemExit("Concurrent worktrees did not share a single validated fill")
+    return elapsed, [r["stats"]["timings_us"] for r in reports]
+
+
+def measure(root, client, remotes, binary, pins, jobs, profiles):
     env = environment(root, remotes)
     lock = client / "Package.resolved"
     original = lock.read_bytes()
@@ -103,16 +145,7 @@ def measure(root, client, remotes, binary, pins):
     for index, scratch in enumerate(["first", "fresh", "fresh"]):
         path = root / scratch
         if binary:
-            args = [
-                binary,
-                "--cache",
-                root / "cache",
-                "--scratch",
-                path,
-                "--json-stats",
-                "package",
-                ".",
-            ]
+            args = depot_args(binary, root / "cache", path, jobs)
         else:
             args = [
                 "swift",
@@ -132,6 +165,7 @@ def measure(root, client, remotes, binary, pins):
                 or stats["reused_workspace"] != (index == 2)
             ):
                 raise SystemExit(f"Unexpected restore behavior: {stats}")
+            profiles[index].append(stats["timings_us"])
             path = Path(report["packages_path"])
         state = json.loads((path / "workspace-state.json").read_text())
         actual = {
@@ -150,22 +184,67 @@ def main():
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--pins", type=int, default=6)
     parser.add_argument("--files", type=int, default=100, help="4 KiB Swift files per pin")
+    parser.add_argument("--jobs", type=int, choices=range(1, 33), default=6, metavar="1..32")
+    parser.add_argument(
+        "--worktrees",
+        type=int,
+        choices=range(1, 33),
+        metavar="1..32",
+        default=1,
+        help="also race N worktrees on an empty cache",
+    )
     args = parser.parse_args()
-    if min(args.runs, args.pins, args.files) < 1 or not args.binary.is_file():
+    if min(args.runs, args.pins, args.files, args.worktrees) < 1 or not args.binary.is_file():
         parser.error("Provide a built binary and positive counts")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         client, remotes = fixture(root, args.pins, args.files)
         tools = {"SwiftDepot": args.binary.resolve(), "SwiftPM": None}
         samples = {name: [] for name in tools}
+        profiles = [[], [], []]
+        races = []
+        waits = []
         print("Seconds: first restore / fresh scratch / same scratch", flush=True)
         for i in range(args.runs):
+            trial = root / f"trial-{i}"
+            trial.mkdir()
             for name in tools if i % 2 == 0 else reversed(tools):
-                row = measure(root / f"{name}-{i}", client, remotes, tools[name], args.pins)
+                row = measure(
+                    trial / name,
+                    client,
+                    remotes,
+                    tools[name],
+                    args.pins,
+                    args.jobs,
+                    profiles,
+                )
                 samples[name].append(row)
                 print(name, i + 1, *(f"{v:.3f}" for v in row), flush=True)
+            if args.worktrees > 1:
+                elapsed, timings = concurrent(
+                    trial / "race", client, remotes, tools["SwiftDepot"], args
+                )
+                races.append(elapsed)
+                waits.append(max(row["lock_wait"] for row in timings) / 1_000_000)
+                print(
+                    "Concurrent",
+                    i + 1,
+                    f"{elapsed:.3f} s, longest lock wait {waits[-1]:.3f} s",
+                    flush=True,
+                )
+            shutil.rmtree(trial)
         for name, rows in samples.items():
             print(name, "median", *(f"{statistics.median(col):.3f}" for col in zip(*rows)))
+
+        print("SwiftDepot median cumulative worker time (ms), stages overlap")
+        for phase in profiles[0][0]:
+            values = [statistics.median(row[phase] for row in rows) / 1000 for rows in profiles]
+            print(phase, *(f"{value:.2f}" for value in values))
+        if races:
+            print(
+                f"{args.worktrees} worktrees: median wall {statistics.median(races):.3f} s, "
+                f"median longest lock wait {statistics.median(waits):.3f} s"
+            )
 
 
 if __name__ == "__main__":

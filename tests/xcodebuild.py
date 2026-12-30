@@ -33,6 +33,14 @@ if failure == "revision":
     dependency["state"]["checkoutState"]["revision"] = "0" * 40
 elif failure == "escaped":
     state["object"]["artifacts"][0]["path"] = str(path)
+elif failure == "traversal":
+    state["object"]["artifacts"][0]["path"] = str(binary / ".." / binary.name)
+elif failure == "linked-state":
+    target = root / "elsewhere.json"
+    path.rename(target)
+    path.symlink_to(target)
+elif failure == "checksum":
+    state["object"]["artifacts"][0]["source"]["checksum"] = "invalid"
 elif failure == "exit":
     sys.exit(42)
 path.write_text(json.dumps(state))

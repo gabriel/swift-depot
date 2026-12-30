@@ -155,6 +155,7 @@ fn json_covers_verified_contents_and_is_independent_of_the_worktree() {
     let fixture = Fixture::new();
     fail(fixture.xcode("one", true).arg("--json"), "offline");
     let cold = report(&mut fixture.xcode("one", false));
+    assert!(cold.get("stats").is_none());
     assert_eq!(cold, report(&mut fixture.xcode("one", true)));
     assert_eq!(cold["packages_path"], json!(fixture.path("one")));
     let warm = report(&mut fixture.xcode("two", true));
@@ -178,6 +179,38 @@ fn json_covers_verified_contents_and_is_independent_of_the_worktree() {
         fixture.xcode("three", true).arg("--json"),
         "content changed",
     );
+}
+
+#[test]
+fn optional_stats_distinguish_resolution_fetches_and_workspace_reuse() {
+    let fixture = Fixture::new();
+    let restore = |scratch, offline| {
+        let mut cmd = fixture.xcode(scratch, offline);
+        serde_json::from_str::<Value>(&checked(cmd.arg("--json-stats").output().unwrap())).unwrap()
+    };
+    let cold = restore("first", false);
+    let cache = fixture.root.path().join("cache");
+    let check = |result: Value, fetched: u64, resolved: bool, reused: bool| {
+        let stats = &result["stats"];
+        assert!(stats["elapsed_ms"].is_u64());
+        assert_eq!(stats["fetched_pins"], fetched);
+        assert_eq!(stats["native_resolution"], resolved);
+        assert_eq!(stats["reused_workspace"], reused);
+        assert_eq!(result["fingerprint"], cold["fingerprint"]);
+    };
+    check(cold.clone(), 1, true, false);
+    check(restore("second", true), 0, false, false);
+    check(restore("second", true), 0, false, true);
+    fs::remove_dir_all(cache.join("sources")).unwrap();
+    check(restore("third", false), 1, false, false);
+    fs::remove_dir_all(cache.join("artifacts")).unwrap();
+    fail(
+        &mut fixture.xcode("fourth", true),
+        "missing binary artifacts",
+    );
+    check(restore("fourth", false), 0, true, false);
+    fs::remove_dir_all(cache.join("graphs")).unwrap();
+    check(restore("first", false), 0, true, true);
 }
 
 #[test]
@@ -244,6 +277,9 @@ fn failed_resolution_never_publishes_a_graph() {
         ("exit", "xcodebuild failed"),
         ("revision", "locked Git pins"),
         ("escaped", "artifact"),
+        ("traversal", "invalid relative artifact path"),
+        ("linked-state", "regular workspace-state.json"),
+        ("checksum", "verified remote SwiftPM artifact"),
     ] {
         fail(
             fixture.xcode("a", false).env("FIXTURE_FAILURE", failure),
@@ -317,6 +353,21 @@ let package = Package(name: "Client", dependencies: [.package(url: "https://exam
     checked(swift().arg("resolve").output().unwrap());
     let original = fs::read(dir.join("Package.resolved")).unwrap();
     let cold = report(fixture.swiftdepot("cold").args(["package", "Client"]));
+    // SwiftPM can use this instead of Package.swift without changing the lock.
+    let variant = dir.join("Package@swift-6.swift");
+    fs::copy(dir.join("Package.swift"), &variant).unwrap();
+    let offline_restore = || {
+        let mut cmd = fixture.swiftdepot("cold");
+        cmd.args(["--offline", "package", "Client"]);
+        cmd
+    };
+    fail(&mut offline_restore(), "offline");
+    let versioned = report(fixture.swiftdepot("cold").args(["package", "Client"]));
+    assert_ne!(cold["graph_id"], versioned["graph_id"]);
+    fs::write(&variant, "// changed").unwrap();
+    fail(&mut offline_restore(), "offline");
+    fs::remove_file(variant).unwrap();
+    assert_eq!(cold["graph_id"], report(&mut offline_restore())["graph_id"]);
     fs::remove_dir_all(fixture.root.path().join("Kit")).unwrap();
     let warm = checked(
         fixture
@@ -346,6 +397,26 @@ let package = Package(name: "Client", dependencies: [.package(url: "https://exam
             .output()
             .unwrap(),
     );
+    checked(
+        fixture
+            .command("swift")
+            .args([
+                "build",
+                "--package-path",
+                "Client",
+                "--force-resolved-versions",
+                "--scratch-path",
+                &warm,
+            ])
+            .output()
+            .unwrap(),
+    );
+    let built = report(
+        fixture
+            .swiftdepot("warm")
+            .args(["--offline", "package", "Client"]),
+    );
+    assert_eq!(built["fingerprint"], cold["fingerprint"]);
     assert_eq!(fs::read(dir.join("Package.resolved")).unwrap(), original);
 }
 

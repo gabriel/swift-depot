@@ -8,7 +8,7 @@ and won both cold comparisons below.
 
 ## Performance
 
-### Incremental builds after v0.2.1
+### Incremental builds in v0.2.2
 
 On the M2 Pro described below, a warm standalone package spent most of
 its restore time starting the Swift driver. Checking the active compiler
@@ -18,10 +18,12 @@ updated `sha2` implementation and checks local frameworks in parallel with
 the private workspace. The digest format stays the same.
 
 The table shows medians from 12 rounds with the published v0.2.1 binary
-and the development build. All columns use the same primed scratch path.
+and the [release-mode build of PR #8](https://github.com/gabriel/swift-depot/pull/8)
+that introduced the v0.2.2 performance changes. All columns use the same
+primed scratch path.
 The last column opts in to reusing previously verified tree digests.
 
-| Warm operation | v0.2.1 | Development default | With `--incremental` |
+| Warm operation | v0.2.1 | v0.2.2 default | With `--incremental` |
 | --- | ---: | ---: | ---: |
 | Toolchain lookup, 6 pins | 140.6 ms | 6.1 ms | 6.4 ms |
 | Restore, 6 pins × 100 files | 158 ms | 21 ms | 14 ms |
@@ -37,7 +39,7 @@ and measure your own end-to-end build, especially for small graphs.
 
 To repeat the comparison, set `BASELINE` to the extracted
 [v0.2.1 executable](https://github.com/gabriel/swift-depot/releases/tag/v0.2.1).
-Omit `--baseline` to compare the development modes alone.
+Omit `--baseline` to compare the two verification modes alone.
 
 ```sh
 mise exec -- cargo build --locked --release
@@ -56,7 +58,7 @@ without imposing a timing threshold.
 
 ### SwiftPM comparison
 
-The comparison used the development CLI in release mode with full content
+The comparison used the same PR #8 build with full content
 checks on an Apple M2 Pro with
 32 GiB RAM, APFS, macOS 27.3, Xcode 27.3, Swift 6.4.4, Git 2.55.0 and
 Rust 1.100.0. Run the following from the repository root with Python 3 and

@@ -37,6 +37,11 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: scripts/package.sh
+      - name: Restore two locked Swift packages with the archived CLI
+        run: |
+          stage="$(mktemp -d)"
+          tar -xzf target/dist/*.tar.gz -C "$stage" swiftdepot
+          python3 scripts/benchmark.py --binary "$stage/swiftdepot" --runs 1 --pins 2 --files 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: swiftdepot-macos-arm64

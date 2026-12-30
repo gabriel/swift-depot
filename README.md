@@ -32,17 +32,36 @@ targets Apple Silicon on macOS 15 or newer. Install Git and Xcode with Swift
 6.3 or newer. The archive includes an ad hoc signed executable. Each release
 provides `SHA256SUMS`.
 
+### Homebrew
+
+Install the release from [gabriel/homebrew-tap](https://github.com/gabriel/homebrew-tap).
+
+```sh
+brew install gabriel/tap/swiftdepot
+swiftdepot --version
+```
+
+To update later, run `brew update` and `brew upgrade gabriel/tap/swiftdepot`.
+
+### mise
+
 To pin the CLI with [mise](https://mise.jdx.dev/), add this entry to
 `mise.toml`, run `mise install`, then `mise exec -- swiftdepot --version`.
 
 ```toml
 [tools]
-"github:gabriel/swift-depot" = "0.2.1"
+"github:gabriel/swift-depot" = "0.2.2"
 ```
 
-The examples assume mise is active in the shell. See the
-[v0.2.1 release notes](https://github.com/gabriel/swift-depot/releases/tag/v0.2.1)
+### Upgrading
+
+See the [v0.2.2 release notes](https://github.com/gabriel/swift-depot/releases/tag/v0.2.2)
 for the archive checksum and full changelog.
+
+**Upgrading from v0.2.1** keeps existing caches, private workspaces and
+fingerprints. Faster Swift compiler lookup and full content verification
+are automatic. For repeated builds on trusted local storage, see
+[incremental builds](#incremental-builds).
 
 **Upgrading from v0.1.0** requires one online restore per graph. The new
 checkout layout disables Git's filesystem monitor inside managed copies.
@@ -115,19 +134,18 @@ Keep the same scratch directory for repeat builds in a worktree. Pass the
 returned path straight to `swift build` or `xcodebuild`. A separate resolve
 step can repeat manifest evaluation. For Xcode, reuse DerivedData as well.
 
-**Development build after v0.2.1.** The default still verifies file contents.
+SwiftDepot verifies file contents by default.
 For standalone packages using Xcode's default Swift compiler, SwiftDepot
 remembers the exact output of `swift --version`. It checks the selected
 compiler and host on every restore. Custom launchers and toolchain overrides
 still run the native version command.
 
 For a trusted, persistent workspace on local APFS, opt in to `--incremental`
-before the subcommand. Set `SWIFTDEPOT` to the absolute path of your
-[development CLI](#development) at `target/release/swiftdepot`.
+before the subcommand.
 
 ```sh
 set -eu
-packages="$("${SWIFTDEPOT:?set SWIFTDEPOT}" --cache "$HOME/Library/Caches/swiftdepot" \
+packages="$(swiftdepot --cache "$HOME/Library/Caches/swiftdepot" \
   --scratch "$PWD/.build/swiftdepot" --incremental package .)"
 swift build --scratch-path "$packages" --force-resolved-versions
 ```
@@ -168,13 +186,13 @@ artifacts and pinned Git sources go into the shared store.
 ### SwiftPM prebuilt libraries
 
 Some Swift toolchains download a compiled library such as SwiftSyntax
-MacroSupport during native resolution. SwiftDepot v0.2.1 supports SwiftPM v7
+MacroSupport during native resolution. SwiftDepot supports SwiftPM v7
 prebuilts attached to versioned Git pins. It verifies their contents
 separately from binary targets and rewrites the library and checkout paths
 for each private workspace.
 
 **Upgrading from v0.2.0** preserves existing graphs and fingerprints.
-If v0.2.0 rejected a prebuilt, run the restore once online with v0.2.1.
+If v0.2.0 rejected a prebuilt, run the restore once online with v0.2.1 or newer.
 Use v0.2.1 or newer for inspection and pruning once the cache contains
 prebuilt receipts.
 
@@ -218,9 +236,10 @@ Package.resolved + project or manifest + toolchain
 
 ## Performance
 
-Median wall time for the development CLI built in release mode versus
-`swift package --force-resolved-versions resolve` on an M2 Pro Mac with APFS,
-macOS 27.3 and Swift 6.4.4. Seven trials used six local Git repositories
+We compared a release build of [PR #8](https://github.com/gabriel/swift-depot/pull/8)
+with `swift package --force-resolved-versions resolve` on an M2 Pro Mac with
+APFS, macOS 27.3 and Swift 6.4.4. The table shows median wall time across
+seven trials using six local Git repositories
 with 100 generated 4 KiB Swift files each. These results use the default
 full content checks and include process startup. They exclude network
 transfers, binary downloads and compilation.
@@ -269,8 +288,8 @@ Use `--json-stats` in place of `--json` to add a `stats` object. It reports
 fetch a missing revision without running the resolver. Statistics stay
 out of the fingerprint.
 
-The development CLI also reports `stats.reused_tree_digests`. It counts
-private checkouts, the artifacts tree (even if empty) and the prebuilt tree,
+`stats.reused_tree_digests` counts private checkouts, the artifacts tree
+(even if empty) and the prebuilt tree,
 if present, whose contents were skipped on an incremental restore. A normal
 restore always reports zero.
 

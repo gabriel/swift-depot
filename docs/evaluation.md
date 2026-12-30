@@ -168,14 +168,14 @@ Measure time to a usable build as well as restore time. An explicit second
 the restored directory directly to the build and compare it with a native
 build using the same destination, cache warmth and compiler settings.
 
-### Prebuilt libraries on the development branch
+### Prebuilt libraries in v0.2.1
 
 A SwiftSyntax 603.0.2 graph resolved successfully on Xcode 27.3. Xcode 27.2
 and its standalone SwiftPM client downloaded MacroSupport for the same pin.
-Both wrote a nonempty `prebuilts` array in workspace state v7. The release
-client expected an empty list and refused to publish either graph.
+Both wrote a nonempty `prebuilts` array in workspace state v7. SwiftDepot
+v0.2.0 expected an empty list and refused to publish either graph.
 
-The follow-up implementation matches the identity and version to a Git pin,
+Version 0.2.1 matches the identity and version to a Git pin,
 checks the private checkout and include directories, and requires a separate
 library directory under `prebuilts/<identity>/<version>/`. Receipts store both
 paths relative to the workspace. The native tool owns discovery and download.

@@ -21,7 +21,7 @@ before adding it to a one-off job.
 
 [Install](#install) · [Xcode](#xcode-project) · [Workspaces](#xcode-workspace) ·
 [SwiftPM](#standalone-swift-package) · [Local packages](#local-packages-and-frameworks) ·
-[Profiling](#profile-a-restore) ·
+[Prebuilts](#swiftpm-prebuilt-libraries) · [Profiling](#profile-a-restore) ·
 [Cache maintenance](#inspect-and-prune-the-cache)
 
 ## Install
@@ -36,11 +36,11 @@ To pin the CLI with [mise](https://mise.jdx.dev/), add this entry to
 
 ```toml
 [tools]
-"github:gabriel/swift-depot" = "0.2.0"
+"github:gabriel/swift-depot" = "0.2.1"
 ```
 
 The examples assume mise is active in the shell. See the
-[v0.2.0 release notes](https://github.com/gabriel/swift-depot/releases/tag/v0.2.0)
+[v0.2.1 release notes](https://github.com/gabriel/swift-depot/releases/tag/v0.2.1)
 for the archive checksum and full changelog.
 
 **Upgrading from v0.1.0** requires one online restore per graph. The new
@@ -130,17 +130,18 @@ A rebuild can change the fingerprint while the graph stays the same. Local
 package sources and frameworks remain under your control. Only downloaded
 artifacts and pinned Git sources go into the shared store.
 
-### SwiftPM prebuilts on the development branch
+### SwiftPM prebuilt libraries
 
-Some toolchains download a compiled library such as SwiftSyntax MacroSupport
-during native resolution. **v0.2.0 rejects these workspace records.** Use
-native resolution for an affected graph when using that release.
+Some Swift toolchains download a compiled library such as SwiftSyntax
+MacroSupport during native resolution. SwiftDepot v0.2.1 supports SwiftPM v7
+prebuilts attached to versioned Git pins. It verifies their contents
+separately from binary targets and rewrites the library and checkout paths
+for each private workspace.
 
-The development build supports SwiftPM v7 prebuilts attached to versioned Git
-pins. It caches the prebuilt tree separately from binary targets, checks its
-contents and rewrites the library and checkout paths during restore. Existing
-graphs without prebuilts keep their v0.2.0 fingerprints. Once a cache contains
-prebuilt receipts, use the newer client for inspection and pruning.
+**Upgrading from v0.2.0** preserves existing graphs and fingerprints.
+If v0.2.0 rejected a prebuilt, run the restore once online with v0.2.1.
+Use v0.2.1 or newer for inspection and pruning once the cache contains
+prebuilt receipts.
 
 ## Architecture
 
@@ -150,10 +151,11 @@ Package.resolved + project or manifest + toolchain
                    SwiftDepot
                         |
         Shared cache for one trusted user
-        Git sources  |  artifacts  |  graph receipts
+    Git sources  |  artifacts and prebuilts  |  receipts
                 /                         \
     private scratch A                private scratch B
     checkouts, artifacts,            checkouts, artifacts,
+    prebuilts,                       prebuilts,
     workspace-state.json             workspace-state.json
              |                                |
       build in worktree A              build in worktree B
@@ -170,12 +172,12 @@ Package.resolved + project or manifest + toolchain
 3. **Validate once per graph.** On a miss, SwiftDepot seeds SwiftPM workspace
    state and runs locked `xcodebuild` or `swift package resolve`. The native
    tool evaluates manifests and checks remote binary downloads. SwiftDepot
-   checks the resulting pins and artifact paths, hashes the extracted files,
-   and saves a receipt with the source digests and relative artifact records.
+   checks the pins, artifact records and prebuilt paths, hashes the files,
+   and saves a receipt with content digests and relative paths.
    Per-entry locks and atomic publication coordinate simultaneous restores.
 4. **Reuse verified contents.** A fresh worktree gets private copies, using
    copy-on-write clones on APFS where available. SwiftDepot checks the
-   contents and rewrites artifact and local package paths for the destination.
+   contents and rewrites artifact, prebuilt and local package paths.
    An existing workspace is verified in place against its receipt. Both paths skip
    native resolution when the required cache data is present.
 
@@ -214,7 +216,7 @@ swiftdepot --cache "$HOME/Library/Caches/swiftdepot" \
 | `schema_version` | Integer `1`. Reject unsupported versions and ignore additional fields. |
 | `packages_path` | Absolute path to the private package directory. |
 | `graph_id` | Opaque identifier for the locked inputs, toolchain and architecture. |
-| `fingerprint` | 64 lowercase hexadecimal characters identifying the graph and verified source and artifact contents. |
+| `fingerprint` | 64 lowercase hexadecimal characters identifying the graph and verified sources, artifacts and prebuilts. |
 | `pin_count` | Number of Git dependencies restored. |
 
 Use `fingerprint` as the dependency input to a downstream build key. Include

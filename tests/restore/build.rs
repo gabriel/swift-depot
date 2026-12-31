@@ -51,6 +51,13 @@ fn combines_cold_resolution_and_build_without_sharing_private_outputs() {
         assert!(args.contains(&format!("COMPILATION_CACHE_CAS_PATH={}", cache.display())));
         assert!(args.contains(&"COMPILATION_CACHE_ENABLE_CACHING=YES".into()));
         assert!(args.contains(&"SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES".into()));
+        if packages.starts_with("/private/var") || packages.starts_with("/private/tmp") {
+            assert!(
+                args.iter()
+                    .any(|arg| arg.starts_with("SWIFT_OTHER_PREFIX_MAPPINGS=")
+                        && arg.contains("/private$(PROJECT_DIR)=/^src"))
+            );
+        }
         assert_eq!(
             args.contains(&"COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES".into()),
             i == 0
@@ -178,6 +185,16 @@ fn guards_managed_inputs_and_does_not_build_an_unverified_workspace() {
         f.xcode("a", false).args(["--", "-quiet"]),
         "require the build subcommand",
     );
+    fail(
+        f.swiftdepot("a")
+            .args(["build", "package", ".", "--scheme", "App"]),
+        "ambiguous package scheme",
+    );
+    fail(
+        f.swiftdepot("a")
+            .args(["build", "--cache-remarks", "package", "."]),
+        "requires an Xcode",
+    );
     for flag in [
         "--scratch-path=outside",
         "--package-path",
@@ -213,4 +230,68 @@ fn guards_managed_inputs_and_does_not_build_an_unverified_workspace() {
     );
     assert_eq!(fs::read(checkout).unwrap(), b"edited");
     assert!(!root.join("builds").exists());
+}
+
+#[test]
+fn concurrent_builds_share_discovery_and_serialize_one_worktree() {
+    let fixture = Fixture::new();
+    let builds = ["one", "two", "one"].map(|scratch| {
+        fixture
+            .build(scratch, &[])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    });
+    let results: [Value; 3] = builds
+        .map(|child| serde_json::from_str(&checked(child.wait_with_output().unwrap())).unwrap());
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| r["stats"]["build"]["combined_resolution"] == true)
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| r["stats"]["reused_workspace"] == true)
+            .count(),
+        1
+    );
+    assert!(
+        results
+            .iter()
+            .all(|r| r["fingerprint"] == results[0]["fingerprint"])
+    );
+    assert_eq!(results[0]["packages_path"], results[2]["packages_path"]);
+    assert_ne!(results[0]["packages_path"], results[1]["packages_path"]);
+    assert_eq!(fixture.builds().len(), 3);
+    assert!(!fixture.root.path().join("resolutions").exists());
+}
+
+#[test]
+fn combined_repair_still_compares_with_the_original_receipt() {
+    let f = Fixture::new();
+    let first = report(&mut f.xcode("good", false));
+    fs::remove_dir_all(f.root.path().join("cache/artifacts")).unwrap();
+    fail(
+        f.build("new", &[]).env("FIXTURE_CONTENT", "unexpected"),
+        "disagree with validated graph",
+    );
+    let repair = report(&mut f.build("new", &[]));
+    assert_eq!(repair["stats"]["cache_status"], "missing_artifacts");
+    assert_eq!(repair["stats"]["build"]["combined_resolution"], true);
+    assert_eq!(first["fingerprint"], repair["fingerprint"]);
+    let warm = report(f.swiftdepot("new").args([
+        "--offline",
+        "--json-stats",
+        "build",
+        "xcode",
+        "App.xcodeproj",
+        "--scheme",
+        "App",
+    ]));
+    assert_eq!(warm["stats"]["build"]["combined_resolution"], false);
+    assert_eq!(warm["fingerprint"], first["fingerprint"]);
 }

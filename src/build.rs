@@ -35,6 +35,18 @@ fn option(arg: &OsStr) -> &[u8] {
     arg.as_encoded_bytes().split(|&b| b == b'=').next().unwrap()
 }
 
+// Xcode standardizes PROJECT_DIR to /var or /tmp, but package sources
+// passed to the compiler can retain the real /private spelling.
+fn private_alias(path: &Path) -> bool {
+    if !path.starts_with("/private/var") && !path.starts_with("/private/tmp") {
+        return false;
+    }
+    let short = Path::new("/").join(path.strip_prefix("/private").unwrap());
+    short
+        .canonicalize()
+        .is_ok_and(|canonical| canonical == path)
+}
+
 impl Build {
     pub fn check_scratch(&self, cache: &Path, scratch: &Path) -> Result<()> {
         if self.input.is_xcode() && !self.no_compiler_cache {
@@ -89,7 +101,8 @@ impl Build {
                 ) || key.starts_with(b"-show")
                     || (!self.no_compiler_cache
                         && (key.starts_with(b"COMPILATION_CACHE_")
-                            || key.ends_with(b"_PREFIX_MAPPING")))
+                            || key.ends_with(b"_PREFIX_MAPPING")
+                            || key.ends_with(b"_OTHER_PREFIX_MAPPINGS")))
             } else {
                 matches!(
                     key,
@@ -136,6 +149,12 @@ impl Build {
                     "CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES",
                     "SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES",
                 ]);
+                if private_alias(packages) {
+                    cmd.args([
+                        r#"SWIFT_OTHER_PREFIX_MAPPINGS=$(inherited) "/private$(PROJECT_DIR)=/^src""#,
+                        r#"CLANG_OTHER_PREFIX_MAPPINGS=$(inherited) "/private$(PROJECT_DIR)=/^src""#,
+                    ]);
+                }
                 if self.cache_remarks {
                     cmd.arg("COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES");
                 }

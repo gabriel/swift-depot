@@ -361,10 +361,10 @@ impl Args {
             return Ok(report);
         }
 
-        // Compile a new graph at its final path. Xcode embeds absolute
+        // Compile a new graph at its final path. Native tools embed absolute
         // locations. Never rename a built tree or take ownership of an
         // existing directory. TempDir removes only our new tree on error.
-        let combined = build.filter(|_| writer.is_some() && !existing && input.is_xcode());
+        let combined = build.filter(|_| writer.is_some() && !existing);
         let staging = if combined.is_some() {
             tempfile::Builder::new()
                 .prefix(&graph.id)
@@ -421,7 +421,7 @@ impl Args {
                 graph.write_state(dir, dir, &[], &[], &[])?;
                 stats.native_resolution = true;
                 if let Some(build) = combined {
-                    eprintln!("swiftdepot: validating graph during Xcode build");
+                    eprintln!("swiftdepot: validating graph during native build");
                     graph.unchanged()?;
                     stats.build = Some(build.run(&self.cache, dir, true)?);
                 } else {

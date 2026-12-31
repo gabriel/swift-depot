@@ -379,7 +379,14 @@ let package = Package(name: "Client", dependencies: [.package(url: "https://exam
     };
     checked(swift().arg("resolve").output().unwrap());
     let original = fs::read(dir.join("Package.resolved")).unwrap();
-    let cold = report(fixture.swiftdepot("cold").args(["package", "Client"]));
+    let cold =
+        report(
+            fixture
+                .swiftdepot("cold")
+                .args(["--json-stats", "build", "package", "Client"]),
+        );
+    assert_eq!(cold["stats"]["build"]["combined_resolution"], true);
+    assert!(cold["stats"]["build"].get("compiler_cache").is_none());
     // SwiftPM can use this instead of Package.swift without changing the lock.
     let variant = dir.join("Package@swift-6.swift");
     fs::copy(dir.join("Package.swift"), &variant).unwrap();

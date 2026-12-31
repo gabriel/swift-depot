@@ -8,6 +8,79 @@ and won both cold comparisons below.
 
 ## Performance
 
+### Precompiled libraries
+
+The [whitepaper](whitepaper.md) explains how to build remote Swift libraries
+before the consumer starts. Use `build --precompiled` when separate worktrees
+or different apps repeatedly compile the same targets. Keep an ordinary
+incremental build as the comparison for a long-lived worktree.
+
+```sh
+mise exec -- cargo build --locked --release
+python3 -B scripts/benchmark_precompiled.py --binary target/release/swiftdepot
+```
+
+The [test](../scripts/benchmark_precompiled.py) creates local Git packages and
+builds executable consumers through Xcode and SwiftPM. The second client adds
+a resource package and changes the graph. After removing the producer's
+scratch directory and compiler store, the second client must reuse Kit and
+Leaf, build only Extra and print the value read from its resource bundle.
+
+The concurrency check takes an OS lock in a separate process, removes the
+libraries and starts two clients. Both must reach the lock before that
+process exits. Together they must publish exactly three modules for five
+uses. The check allows either consumer to win the race. Each executable
+runs and verifies a Swift value, a call through a C target and a custom
+compilation condition. A damaged library forces a targeted repair. A broken
+app must fail after publication and leave reusable libraries for the next
+app. These are correctness checks. The small fixture's timings depend
+heavily on tool startup.
+
+The iOS app also built for a generic arm64 phone after the simulator build.
+The device build selected its own environment and published 17 libraries.
+It reused none of the simulator slices. The unsigned executable reported
+the iOS platform, with an arm64 iOS Swift module for each archive. This was
+a build check only.
+
+#### Measuring complete apps
+
+The reference executable came from main after [#12](https://github.com/gabriel/swift-depot/pull/12)
+and [#13](https://github.com/gabriel/swift-depot/pull/13). The candidate
+added `--precompiled`. Both used the same private app checkout, toolchain,
+configuration and native build arguments. Five applications supplied five
+different package graphs. The apps and their source repositories are private.
+
+- **First use.** Prime the ordinary graph and caches, discard the workspace
+  and time the candidate creating its first libraries. Record this once,
+  separately from the paired samples. The cost includes the app itself.
+- **Fresh.** Delete scratch and derived products between runs. For Xcode,
+  make the same APFS clone of the compiler cache after both primers for
+  each arm. For SwiftPM, use the default engine in both arms. Retain the
+  package store. Only the candidate uses previously prepared libraries.
+- **No-op and edit.** Reuse each arm's private scratch after a fresh build.
+  Check that a no-op preserves the selected app object, add a private Swift
+  declaration, require the object to rebuild and restore the source bytes.
+- **Empty compiler cache.** For Xcode, repeat fresh builds after removing
+  the compiler store for both arms. Keep locked packages and candidate
+  libraries available. This isolates replay from compiler cache warmth.
+- **Validation.** Alternate arm order. Time each whole CLI invocation,
+  including checks and waits. Require a successful build, unchanged lockfile,
+  exact Git revisions, an arm64 executable, the same dynamic library names,
+  matching bundle inventories and matching resource payloads. Metadata
+  plists and signatures are excluded from the resource comparison. Require
+  each selected archive to match its producer byte for byte, the expected
+  Swift module header to exist and the source module to be absent from the
+  top level of Products. Reject a fallback, refetch or unexpected publication.
+  No interactive or runtime testing of these five apps is implied.
+
+In a separate concurrency run, two of the apps used a new, empty library
+namespace, the same Mac destination and aligned command-line settings.
+They requested 33 libraries and produced 28 distinct entries. Five were
+shared and seven other common module names had different input commits.
+The second build obtained the five archives while the first app was still
+building. This measures duplication under compatible settings. App-specific
+overrides can cause different environment keys in ordinary workflows.
+
 ### Cross-project reuse
 
 Run the [revision benchmark](../scripts/benchmark_revisions.py) from the
@@ -121,7 +194,7 @@ A hit count only covers eligible compile jobs. In a small or unchanged
 build the time spent starting Xcode, loading manifests, running scripts
 and linking can dominate. Measure your workload before choosing a backend.
 
-The cache stores compiler results. Each build uses a private workspace
+The default build path caches compiler results. Each build uses a private workspace
 and native build database. A new graph can resolve and compile in a
 single process at its final path. A failed first build removes that new
 workspace without publishing a graph. When an existing workspace survives
@@ -306,7 +379,8 @@ Include the cost of saving and restoring a CI cache before deciding to keep it.
 | Workspace integrity (`src/store.rs`) | Hashes cover paths, bytes, executable bits and relative symlink targets. Private copies isolate edits. | Empty directories and Git's mutable index are excluded. Git objects and configuration are included, so different Git storage representations can invalidate a receipt even for the same revision. |
 | Native boundary (`src/swiftpm.rs`) | The resolver owns manifest evaluation and remote archive checksums. The CLI now applies identical path checks before caching and replaying artifact records. | Workspace state is coupled to SwiftPM v7. A new layout should fail closed until tested. A local digest cannot authenticate a cache supplied by an untrusted writer. |
 | Concurrency (`src/main.rs`) | Locks guard each destination, graph fill, source and artifact. Processes waiting for a fill now release the graph lock before copying an already published result. | Each process owns its worker pool. Several simultaneous worktrees can still compete for disk bandwidth. Never clear a live cache. |
-| Native builds (`src/build.rs`) | A locked Xcode or SwiftPM build can fill the dependency cache in one invocation. Prefix mappings allow Xcode to replay compiler output across private directories. | Xcode still loads the package graph. A cold fill holds the graph lock through the first build. Linked products, script results and DerivedData stay in the worktree. |
+| Native builds (`src/build.rs`) | By default a locked Xcode or SwiftPM build can fill the dependency cache in one invocation. Prefix mappings allow Xcode to replay compiler output across private directories. | Xcode still loads the package graph. A cold fill holds the graph lock through the first build. Linked products, script results and DerivedData stay in the worktree. |
+| Precompiled libraries (`src/build/precompiled/`) | Preparation uses the native target graph, checks keyed static libraries and publishes them under ordered per-target locks before starting the app. | Assumes stable pinned inputs and conventional manifests. The PIF format and product layout are toolchain-specific. Unsupported inputs can add planning time before a source build. |
 | Integration and releases | Tests cover offline restores, corruption, failed publication, concurrent worktrees, cache eviction and a Swift build after removing the remote. CI also runs the archived executable against two packages. | CI tests a generated XCFramework and a two-project workspace on the oldest and newest eligible Xcodes installed on the runner. The archive is seeded locally, so the test excludes HTTP and authentication. |
 
 The review reproduced a stale hit by adding `Package@swift-6.swift` with
@@ -460,6 +534,12 @@ tree requires native resolution for a fresh scratch path. A changed tree
 fails verification, including when applying a prune.
 
 ### Cache maintenance
+
+`precompiled_bytes` reports the separate library store and saved plans.
+The same target can be useful to graphs the cache has never seen. Graph
+pruning leaves these entries in place. Remove only the `precompiled`
+directory inside an idle cache to evict the libraries and plans.
+
 
 `cache inspect --json` reports schema version 1, graph receipts, source
 objects and artifact trees. The `graph_ids` on each object list its owners.

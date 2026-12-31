@@ -50,6 +50,7 @@ pub struct Records {
 }
 
 pub struct Graph {
+    pub toolchain: Vec<u8>,
     pub id: String,
     pub pins: Vec<Pin>,
     manifest: (PathBuf, Vec<u8>),
@@ -309,6 +310,7 @@ impl Input {
         inputs.extend(additional_inputs.iter().map(String::as_bytes));
         Ok(Graph {
             id: key(&inputs),
+            toolchain: version,
             pins,
             manifest: (manifest, bytes),
             additional_inputs,
@@ -383,6 +385,10 @@ impl Input {
 }
 
 impl Graph {
+    pub fn lock_bytes(&self) -> &[u8] {
+        &self.resolved.bytes
+    }
+
     pub fn unchanged(&self) -> Result<()> {
         ensure!(
             fs::read(&self.manifest.0)? == self.manifest.1,
@@ -488,6 +494,27 @@ impl Graph {
     }
 
     pub fn read_state(&self, workspace: &Path) -> Result<Records> {
+        self.read_build_state(workspace, &[])
+    }
+
+    // Only a separate build view can contain local artifacts in a remote
+    // checkout. Never admit those records into the shared graph receipt.
+    pub fn read_build_state(&self, workspace: &Path, binaries: &[Value]) -> Result<Records> {
+        self.read_workspace_state(workspace, binaries, false)
+    }
+
+    // A library-only root can omit products that the app consumes. Keep
+    // checking every pin and reject any unrecognized local binary.
+    pub fn read_library_state(&self, workspace: &Path, binaries: &[Value]) -> Result<Records> {
+        self.read_workspace_state(workspace, binaries, true)
+    }
+
+    fn read_workspace_state(
+        &self,
+        workspace: &Path,
+        binaries: &[Value],
+        allow_unused: bool,
+    ) -> Result<Records> {
         let state = workspace.join("workspace-state.json");
         ensure!(
             state.symlink_metadata()?.is_file(),
@@ -500,6 +527,35 @@ impl Graph {
                 .and_then(Value::as_array_mut)
                 .context("invalid SwiftPM artifacts")?,
         );
+        // Xcode can spell the system temporary directory as /var instead
+        // of /private/var. Only accept that alias of the exact generated path.
+        if !binaries.is_empty()
+            && (workspace.starts_with("/private/var") || workspace.starts_with("/private/tmp"))
+        {
+            for item in &mut artifacts {
+                if item["source"]["type"] == "local"
+                    && item["packageRef"]["kind"] == "remoteSourceControl"
+                {
+                    let path = Path::new(
+                        item["path"]
+                            .as_str()
+                            .context("missing local artifact path")?,
+                    );
+                    if path.starts_with("/var") || path.starts_with("/tmp") {
+                        let full = Path::new("/private").join(path.strip_prefix("/")?);
+                        ensure!(path.canonicalize()? == full, "invalid local artifact alias");
+                        item["path"] = json!(full);
+                    }
+                }
+            }
+        }
+        for binary in binaries {
+            if let Some(index) = artifacts.iter().position(|a| a == binary) {
+                artifacts.remove(index);
+            } else {
+                ensure!(allow_unused, "missing native record for precompiled target");
+            }
+        }
         let mut prebuilts: Vec<Prebuilt> = serde_json::from_value(std::mem::replace(
             actual
                 .pointer_mut("/object/prebuilts")
@@ -583,6 +639,7 @@ fn versioned_manifests_are_rechecked_during_restore() {
     fs::write(&file, "").unwrap();
     fs::write(&lock, "").unwrap();
     let graph = Graph {
+        toolchain: vec![],
         id: String::new(),
         pins: vec![],
         manifest: (file, vec![]),

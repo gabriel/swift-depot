@@ -13,7 +13,7 @@ from pathlib import Path
 from benchmark import MANIFEST, ORIGIN, check_revisions, environment, run
 
 
-def libraries(root, env):
+def libraries(root, env, *, resources=False):
     def commit(repo):
         run(["git", "add", "."], repo, env)
         run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
@@ -24,13 +24,29 @@ def libraries(root, env):
         repo = root / f"{repo_name}.git"
         source = repo / "Sources" / name / f"{name}.swift"
         source.parent.mkdir(parents=True)
+        bundle = ""
+        if resources and name == "Extra":
+            (source.parent / "value.txt").write_text("from the bundle")
+            catalog = source.parent / "Documentation.docc"
+            catalog.mkdir()
+            (catalog / "Extra.md").write_text("# ``Extra``\n")
+            contents += """
+import Foundation
+public func message() throws -> String {
+    try String(contentsOf: Bundle.module.url(forResource: "value", withExtension: "txt")!, encoding: .utf8)
+}
+"""
+            bundle = ', resources: [.copy("value.txt")]'
         source.write_text(contents)
-        (repo / "Package.swift").write_text(MANIFEST + f"""
+        tools = MANIFEST.replace(": 6.3", ":5.1") if resources and name == "Leaf" else MANIFEST
+        (repo / "Package.swift").write_text(tools + f"""
 let package = Package(name: "{name}",
     products: [.library(name: "{name}", targets: ["{name}"])],
     dependencies: [{dependencies}],
-    targets: [{other_targets}.target(name: "{name}", dependencies: [{imports}])])
+    targets: [{other_targets}.target(name: "{name}", dependencies: [{imports}]{bundle})])
 """)
+        if resources and name == "Extra":
+            (repo / "Package@swift-6.swift").write_bytes((repo / "Package.swift").read_bytes())
         run(["git", "init", "--quiet", "--template="], repo, env)
         original = commit(repo)
         run(["git", "tag", "1.0.0"], repo, env)

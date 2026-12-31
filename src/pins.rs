@@ -85,6 +85,10 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Pin>> {
 }
 
 impl Pin {
+    pub fn location(&self) -> &str {
+        &self.location
+    }
+
     pub fn revision(&self) -> &str {
         &self.state.revision
     }
@@ -101,6 +105,18 @@ impl Pin {
 
     pub fn version(&self) -> Option<&str> {
         self.state.version.as_deref()
+    }
+
+    // The staging manifest must preserve the kind of the requirement,
+    // even though the lockfile fixes all three forms to a commit.
+    pub fn requirement(&self) -> (&'static str, &str) {
+        if let Some(version) = self.version() {
+            ("exact", version)
+        } else if let Some(branch) = &self.state.branch {
+            ("branch", branch)
+        } else {
+            ("revision", self.revision())
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -244,8 +260,21 @@ mod tests {
         let lock = json!({"version":2, "pins":[pin()]});
         let pins = parse(lock.to_string().as_bytes()).unwrap();
         let dependency = pins[0].dependency();
+        assert_eq!(pins[0].requirement(), ("branch", "main"));
         assert_eq!(dependency["subpath"], "Foo");
         assert_eq!(dependency["state"]["checkoutState"], pin()["state"]);
+    }
+
+    #[test]
+    fn staging_preserves_exact_versions_and_revisions() {
+        for version in [None, Some("2.1.0")] {
+            let mut item = pin();
+            item["state"] = json!({"revision":"a".repeat(40),"version":version});
+            let lock = json!({"version":3, "pins":[item]});
+            let pins = parse(lock.to_string().as_bytes()).unwrap();
+            let expected = version.map_or(("revision", pins[0].revision()), |v| ("exact", v));
+            assert_eq!(pins[0].requirement(), expected);
+        }
     }
 
     #[test]

@@ -1,7 +1,6 @@
-//! Let the native build system decide which compilation jobs are reusable.
-//! Only the compiler's content store travels between builds. Writable package
-//! trees, build databases, modules and linked products stay private.
+//! Drive native builds with compiler caching and optional static dependency artifacts.
 mod compiler;
+pub(crate) mod precompiled;
 mod remarks;
 
 use crate::pins::Pin;
@@ -16,6 +15,9 @@ use std::time::Instant;
 
 #[derive(Args)]
 pub struct Build {
+    /// Reuse precompiled Swift package libraries for compatible arm64 builds.
+    #[arg(long, conflicts_with = "swiftpm_compiler_cache")]
+    pub precompiled: bool,
     /// Leave Xcode's compilation settings alone.
     #[arg(long)]
     no_compiler_cache: bool,
@@ -33,6 +35,8 @@ pub struct Build {
 pub struct BuildStats {
     pub native_build_ms: u128,
     pub combined_resolution: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    precompiled: Option<precompiled::Stats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     compiler_cache: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -150,20 +154,27 @@ impl Build {
         packages: &Path,
         pins: &[Pin],
         combined: bool,
+        view: Option<(&Path, &Path)>,
     ) -> Result<BuildStats> {
         let start = Instant::now();
         let compiler_cache = self.compiler_cache(cache)?;
         // Retain the temporary driver helper until the build process exits.
         let _dsymutil;
         let extra = self.input.extra();
-        let mut cmd = if let Some(mut cmd) = self.input.xcode_command(packages)? {
+        // Swift Build canonicalizes source symlinks. Continue mapping the
+        // real pinned sources even when the manifest lives in a build view.
+        let workspace = view.map_or(packages, |(path, _)| path);
+        let mut cmd = if let Some(mut cmd) = self.input.xcode_command(workspace)? {
             cmd.arg("-disableAutomaticPackageResolution");
             if !extra.iter().any(|a| option(a) == b"-derivedDataPath") {
                 cmd.arg("-derivedDataPath")
-                    .arg(packages.with_extension("DerivedData"));
+                    .arg(workspace.with_added_extension("DerivedData"));
             }
             if let Some(path) = &compiler_cache {
                 compiler::xcode(&mut cmd, path, packages, pins, self.cache_remarks)?;
+            }
+            if view.is_some() {
+                cmd.arg(r#"SWIFT_INCLUDE_PATHS=$(inherited) "$(BUILT_PRODUCTS_DIR)/include""#);
             }
             cmd.args(extra).arg("build");
             cmd
@@ -175,7 +186,7 @@ impl Build {
             cmd.args(["build", "--package-path"])
                 .arg(directory)
                 .arg("--scratch-path")
-                .arg(packages)
+                .arg(workspace)
                 .arg("--force-resolved-versions");
             if let Some(path) = &compiler_cache {
                 _dsymutil = compiler::swiftpm(
@@ -186,6 +197,9 @@ impl Build {
                     directory,
                     self.cache_remarks,
                 )?;
+            }
+            if let Some((_, path)) = view {
+                cmd.args(["-Xswiftc", "-I", "-Xswiftc"]).arg(path);
             }
             cmd.args(extra);
             cmd
@@ -206,6 +220,7 @@ impl Build {
         Ok(BuildStats {
             native_build_ms: start.elapsed().as_millis(),
             combined_resolution: combined,
+            precompiled: None,
             compiler_cache,
             dependencies,
         })

@@ -27,9 +27,9 @@ codesign --force --sign - --identifier dev.swiftdepot.cli "$stage/swiftdepot"
 codesign --verify --strict "$stage/swiftdepot"
 cp LICENSE README.md "$stage"
 mkdir "$stage/docs"
-cp docs/evaluation.md "$stage/docs/"
+cp docs/evaluation.md docs/whitepaper.md "$stage/docs/"
 archive="swiftdepot-$tag-macos-arm64.tar.gz"
-COPYFILE_DISABLE=1 tar -czf "$out/$archive" -C "$stage" swiftdepot LICENSE README.md docs/evaluation.md
+COPYFILE_DISABLE=1 tar -czf "$out/$archive" -C "$stage" swiftdepot LICENSE README.md docs/evaluation.md docs/whitepaper.md
 mkdir "$stage/check"
 tar -xzf "$out/$archive" -C "$stage/check"
 test "$("$stage/check/swiftdepot" --version)" = "$version"

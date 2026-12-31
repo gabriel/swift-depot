@@ -4,6 +4,7 @@
 import argparse
 import json
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -12,6 +13,19 @@ import time
 from pathlib import Path
 
 from benchmark import check_revisions, environment, fixture, run
+
+
+def compiler_settings(log):
+    """Show whether Xcode passed caching and prefix maps to a Swift dependency."""
+    for line in log.splitlines():
+        if "builtin-SwiftDriver -- " not in line or "-module-name Kit0 " not in line:
+            continue
+        flags = shlex.split(line)
+        # Log only virtual destinations, never the host's paths or environment.
+        maps = sorted(set(re.findall(r"=/\^([a-z]+)\b", " ".join(flags))))
+        print(f"Kit0 Swift driver cache={'-cache-compile-job' in flags} prefix maps={','.join(maps)}")
+        return
+    print("Swift driver settings unreported")
 
 
 def compare(root, args):
@@ -23,10 +37,10 @@ def compare(root, args):
     source = client / "Sources/Client/main.swift"
     fingerprint = None
 
-    def trial(mode, kind, n, expected, *settings):
+    def trial(mode, kind, n, expected, *settings, reuse=None, outputs=None):
         nonlocal fingerprint
         # Change both the scratch and DerivedData paths on every fresh build.
-        folder = root / f"{mode}-{n}"
+        folder = root / f"{mode}-{reuse if reuse is not None else n}"
         cmd = [binary, "--cache", cache, "--scratch", folder, "--incremental", "--json-stats"]
         if kind != "prime":
             cmd.append("--offline")
@@ -37,6 +51,8 @@ def compare(root, args):
                 "-destination", "platform=macOS,arch=arm64", "CODE_SIGNING_ALLOWED=NO"]
         if mode == "off":
             cmd.append("COMPILATION_CACHE_ENABLE_CACHING=NO")
+        if outputs is not None:
+            cmd += ["-derivedDataPath", outputs]
         cmd.extend(settings)
         start = time.perf_counter()
         process = subprocess.run(cmd, env=env, cwd=client, text=True, capture_output=True, check=False)
@@ -52,12 +68,13 @@ def compare(root, args):
         if (report["fingerprint"] != fingerprint
                 or stats["build"]["combined_resolution"] != (kind == "prime")
                 or ("compiler_cache" in stats["build"]) != (mode == "on")
-                or stats["reused_workspace"] != (kind == "edit")
+                or stats["reused_workspace"] != (kind == "edit" or reuse is not None)
                 or (kind != "prime" and (stats["native_resolution"] or stats["fetched_pins"]))):
             raise SystemExit(f"Unexpected graph or build state: {report}")
-        product = packages.with_suffix(".DerivedData") / "Build/Products/Debug/Client"
+        derived = outputs or packages.with_suffix(".DerivedData")
+        product = derived / "Build/Products/Debug/Client"
         output = run([product], client, env)[1].splitlines()
-        if kind == "relocate":
+        if kind in {"relocate", "probe"}:
             if len(output) != 3 or output[1] != "Client/main.swift":
                 raise SystemExit(f"Unexpected file identity: {output}")
             path = Path(output[2])
@@ -68,10 +85,15 @@ def compare(root, args):
         if output != [str(expected)]:
             raise SystemExit(f"Unexpected client output: {output}")
         hits = re.search(r"(?m)^note: (\d+) hits / (\d+) cacheable tasks", process.stderr)
-        reuse = f"{hits[1]}/{hits[2]}" if hits else "unreported"
-        print(f"{kind} {n} cache={mode} {elapsed:.3f}s hits={reuse}", flush=True)
+        count = f"{hits[1]}/{hits[2]}" if hits else "unreported"
+        print(f"{kind} {n} cache={mode} {elapsed:.3f}s hits={count}", flush=True)
+        if args.probe_paths and kind == "prime":
+            compiler_settings(process.stderr)
         return elapsed
 
+    if args.probe_paths:
+        print(run(["xcodebuild", "-version"], client, env)[1].strip())
+        print(run(["swift", "--version"], client, env)[1].splitlines()[0])
     trial("on", "prime", 0, 0)
     # Both arms must build from the same offline dependency store.
     shutil.rmtree(remotes)
@@ -102,6 +124,17 @@ def compare(root, args):
     trial("on", "relocate", "flags", 2, "SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG ALTERNATE")
     trial("off", "relocate", "native-path", 1)
 
+    if args.probe_paths:
+        # Isolate paths that can make cache hits toolchain-dependent. Start
+        # each probe with no products or build database, even at a reused path.
+        derived = root / "probe-output"
+        trial("on", "probe", "base", 1, outputs=derived)
+        shutil.rmtree(derived)
+        trial("on", "probe", "same-paths", 1, reuse="base", outputs=derived)
+        shutil.rmtree(derived)
+        trial("on", "probe", "new-outputs", 1, reuse="base", outputs=root / "other-output")
+        trial("on", "probe", "new-packages", 1, outputs=derived)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -109,6 +142,8 @@ if __name__ == "__main__":
     parser.add_argument("--pins", type=int, default=4)
     parser.add_argument("--files", type=int, default=20)
     parser.add_argument("--runs", type=int, default=4)
+    parser.add_argument("--probe-paths", action="store_true",
+                        help="Check compiler settings and vary package and output paths separately")
     options = parser.parse_args()
     if min(options.runs, options.pins, options.files) < 1 or not options.binary.is_file():
         parser.error("Provide a built binary and positive counts")

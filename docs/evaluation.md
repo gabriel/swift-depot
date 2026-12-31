@@ -72,6 +72,22 @@ On Xcode 27.3, project prefix mapping preserved `Client/main.swift` as
 the file ID and produced `/^src/Sources/Client/main.swift` as the path.
 The control without mapping reported the new physical source location.
 
+Compiler hits vary between Xcodes. The [hosted CI run](https://github.com/gabriel/swift-depot/actions/runs/52900629451)
+reported only 4 of 14 hits after relocating the smaller fixture, even
+though the executable and revision checks passed. Run the following
+diagnostic on the target runner before estimating savings from reuse.
+
+```sh
+python3 scripts/benchmark_compiled.py --runs 1 --pins 2 --files 3 --probe-paths
+```
+
+The diagnostic prints the active toolchain and the cache and prefix
+mapping options Xcode gave the Swift driver. After the timed comparisons,
+it clears all build outputs and tests a rebuild at the same paths, then
+changes only DerivedData and only the package directory in turn.
+Compare the hit counts with the same-path result. A passing correctness
+check alone gives no guarantee of a high hit rate.
+
 For ordinary `build package`, SwiftDepot keeps the native SwiftPM backend.
 Forcing compiler caching through `-Xswiftc` on the tested Swift 6.4.4 driver
 reproduced [SwiftPM issue #10562](https://github.com/swiftlang/swift-package-manager/issues/10562).

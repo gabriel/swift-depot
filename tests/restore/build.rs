@@ -51,11 +51,13 @@ fn combines_cold_resolution_and_build_without_sharing_private_outputs() {
         assert!(args.contains(&format!("COMPILATION_CACHE_CAS_PATH={}", cache.display())));
         assert!(args.contains(&"COMPILATION_CACHE_ENABLE_CACHING=YES".into()));
         assert!(args.contains(&"SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES".into()));
-        if packages.starts_with("/private/var") || packages.starts_with("/private/tmp") {
-            assert!(
-                args.iter()
-                    .any(|arg| arg.starts_with("SWIFT_OTHER_PREFIX_MAPPINGS=")
-                        && arg.contains("/private$(PROJECT_DIR)=/^src"))
+        for language in ["SWIFT", "CLANG"] {
+            let key = format!("{language}_OTHER_PREFIX_MAPPINGS=");
+            let mappings = args.iter().find_map(|arg| arg.strip_prefix(&key)).unwrap();
+            assert!(mappings.starts_with(r#"$(inherited) "$(WORKSPACE_DIR)=/^workspace""#));
+            assert_eq!(
+                mappings.contains("/private$(PROJECT_DIR)=/^src"),
+                packages.starts_with("/private/var") || packages.starts_with("/private/tmp")
             );
         }
         assert_eq!(
@@ -111,6 +113,7 @@ fn accepts_explicit_derived_data_and_preserves_native_arguments() {
     );
     assert_eq!(args.iter().filter(|a| *a == "-derivedDataPath").count(), 1);
     assert!(!args.iter().any(|a| a.starts_with("COMPILATION_CACHE_")));
+    assert!(!args.iter().any(|a| a.contains("PREFIX_MAPPING")));
 }
 
 #[test]

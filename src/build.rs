@@ -149,11 +149,15 @@ impl Build {
                     "CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES",
                     "SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES",
                 ]);
+                // Package targets use the app's workspace as their compiler
+                // working directory. It moves independently of PROJECT_DIR,
+                // which belongs to each dependency's private checkout.
+                let mut mappings = String::from(r#"$(inherited) "$(WORKSPACE_DIR)=/^workspace""#);
                 if private_alias(packages) {
-                    cmd.args([
-                        r#"SWIFT_OTHER_PREFIX_MAPPINGS=$(inherited) "/private$(PROJECT_DIR)=/^src""#,
-                        r#"CLANG_OTHER_PREFIX_MAPPINGS=$(inherited) "/private$(PROJECT_DIR)=/^src""#,
-                    ]);
+                    mappings.push_str(r#" "/private$(PROJECT_DIR)=/^src""#);
+                }
+                for language in ["SWIFT", "CLANG"] {
+                    cmd.arg(format!("{language}_OTHER_PREFIX_MAPPINGS={mappings}"));
                 }
                 if self.cache_remarks {
                     cmd.arg("COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES");

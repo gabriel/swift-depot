@@ -118,7 +118,8 @@ validates a separate copy first to preserve your edits.
 
 Xcode decides which compile jobs can replay Swift modules, object files and
 Clang results from `$cache/CompilationCache.noindex`. SwiftDepot enables its
-compilation cache and maps machine-specific source and output prefixes.
+compilation cache and maps source, workspace and output paths so moving
+the checkout can still produce cache hits.
 The build system still runs dependency analysis, scripts and linking as
 needed. Build databases, writable checkouts and app bundles stay private.
 
@@ -340,9 +341,9 @@ Package.resolved + project or manifest + toolchain
 ## Performance
 
 In a [four-package Xcode benchmark](docs/evaluation.md#compiled-builds),
-fresh builds took a median **3.58 s with compiler reuse** and **4.16 s
-without it** after priming. The single-file edit check took 1.96 s in both
-modes. These are end-to-end builds. The older restore results below measure
+fresh builds took a median **4.12 s with compiler reuse** and **4.68 s
+without it** after priming. A single-file edit took 1.80 s with caching and
+1.77 s without it. These are end-to-end builds. The older results measure
 dependency preparation separately.
 
 We compared a release build of [PR #8](https://github.com/gabriel/swift-depot/pull/8)

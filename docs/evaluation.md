@@ -21,7 +21,7 @@ python3 scripts/benchmark_compiled.py --runs 4 --pins 4 --files 20
 ```
 
 On an M2 Pro with 32 GiB of memory, macOS 27.3, Xcode 27.3 and Swift 6.4.4,
-the first build took 5.124 s with no cached compile tasks. Subsequent trials
+the first build took 5.818 s with no cached compile tasks. Subsequent trials
 used a warm dependency store and different package and DerivedData paths.
 Both modes ran `swiftdepot --offline --incremental build package . --scheme Client`
 with the same cache and private scratch settings. The control used
@@ -32,14 +32,14 @@ fingerprint and executable output after timing.
 
 | Fresh build | Cache off | Cache on | Compiler hits |
 | --- | ---: | ---: | ---: |
-| 1 | 4.410 s | 3.650 s | 54 / 54 |
-| 2 | 4.088 s | 3.513 s | 54 / 54 |
-| 3 | 4.051 s | 3.464 s | 54 / 54 |
-| 4 | 4.238 s | 3.669 s | 54 / 54 |
-| Median | 4.163 s | 3.582 s | |
+| 1 | 4.639 s | 4.095 s | 54 / 54 |
+| 2 | 4.714 s | 4.112 s | 54 / 54 |
+| 3 | 4.650 s | 4.151 s | 54 / 54 |
+| 4 | 5.390 s | 4.131 s | 54 / 54 |
+| Median | 4.682 s | 4.122 s | |
 
-This saved **14%** of fresh build time in this fixture. A final client
-edit took 1.961 s with caching off and 1.964 s with it on. Both executables
+This saved **12%** of fresh build time in this fixture. A client
+edit took 1.768 s with caching off and 1.802 s with it on. Both executables
 printed the new value. The two changed compilation jobs missed as expected.
 A hit count only covers eligible compile jobs. In a small or unchanged
 build the time spent starting Xcode, loading manifests, running scripts
@@ -58,6 +58,12 @@ same Swift package sources. In a two-package test this produced 6 hits out
 of 14 even when all inputs were unchanged. After checking that the shorter
 system path resolves to the private package directory, SwiftDepot supplies
 the alternate source mapping too. The same test then reported 14 hits.
+
+Xcode can also pass the app workspace as the compiler's working directory
+for a dependency. Mapping the dependency project alone left that path
+specific to one worktree. In a separate two-package trial, moving the
+client reduced reuse from 14 hits to 6. Mapping `$(WORKSPACE_DIR)` for
+both Swift and Clang restored all 14 hits after the move.
 
 After the timing trials, the benchmark copies the client into a different
 worktree, removes the original and recompiles with a changed Swift condition.

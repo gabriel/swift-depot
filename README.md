@@ -341,9 +341,9 @@ Package.resolved + project or manifest + toolchain
 ## Performance
 
 In a [four-package Xcode benchmark](docs/evaluation.md#compiled-builds),
-fresh builds took a median **4.12 s with compiler reuse** and **4.68 s
+fresh builds took a median **3.47 s with compiler reuse** and **4.06 s
 without it** after priming. A single-file edit took 1.80 s with caching and
-1.77 s without it. These are end-to-end builds. The older results measure
+1.83 s without it. These are end-to-end builds. The older results measure
 dependency preparation separately.
 
 We compared a release build of [PR #8](https://github.com/gabriel/swift-depot/pull/8)

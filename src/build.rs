@@ -35,8 +35,8 @@ fn option(arg: &OsStr) -> &[u8] {
     arg.as_encoded_bytes().split(|&b| b == b'=').next().unwrap()
 }
 
-// Xcode standardizes PROJECT_DIR to /var or /tmp, but package sources
-// passed to the compiler can retain the real /private spelling.
+// Xcode standardizes project and output directories to /var or /tmp,
+// while Clang and Swift can also see the real /private spelling.
 fn private_alias(path: &Path) -> bool {
     if !path.starts_with("/private/var") && !path.starts_with("/private/tmp") {
         return false;
@@ -152,9 +152,16 @@ impl Build {
                 // Package targets use the app's workspace as their compiler
                 // working directory. It moves independently of PROJECT_DIR,
                 // which belongs to each dependency's private checkout.
-                let mut mappings = String::from(r#"$(inherited) "$(WORKSPACE_DIR)=/^workspace""#);
+                // Xcode also generates Clang module maps outside the target's
+                // PROJECT_TEMP_DIR. An unmapped path there can invalidate the
+                // precompiled module and every Swift job that imports it.
+                let mut mappings = String::from(
+                    r#"$(inherited) "$(WORKSPACE_DIR)=/^workspace" "$(PROJECT_TEMP_ROOT)=/^obj""#,
+                );
                 if private_alias(packages) {
-                    mappings.push_str(r#" "/private$(PROJECT_DIR)=/^src""#);
+                    mappings.push_str(
+                        r#" "/private$(PROJECT_DIR)=/^src" "/private$(PROJECT_TEMP_ROOT)=/^obj""#,
+                    );
                 }
                 for language in ["SWIFT", "CLANG"] {
                     cmd.arg(format!("{language}_OTHER_PREFIX_MAPPINGS={mappings}"));

@@ -55,9 +55,13 @@ fn combines_cold_resolution_and_build_without_sharing_private_outputs() {
             let key = format!("{language}_OTHER_PREFIX_MAPPINGS=");
             let mappings = args.iter().find_map(|arg| arg.strip_prefix(&key)).unwrap();
             assert!(mappings.starts_with(r#"$(inherited) "$(WORKSPACE_DIR)=/^workspace""#));
+            assert!(mappings.contains(r#""$(PROJECT_TEMP_ROOT)=/^obj""#));
+            let aliased =
+                packages.starts_with("/private/var") || packages.starts_with("/private/tmp");
+            assert_eq!(mappings.contains("/private$(PROJECT_DIR)=/^src"), aliased);
             assert_eq!(
-                mappings.contains("/private$(PROJECT_DIR)=/^src"),
-                packages.starts_with("/private/var") || packages.starts_with("/private/tmp")
+                mappings.contains("/private$(PROJECT_TEMP_ROOT)=/^obj"),
+                aliased
             );
         }
         assert_eq!(

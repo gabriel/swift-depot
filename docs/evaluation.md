@@ -21,7 +21,7 @@ python3 scripts/benchmark_compiled.py --runs 4 --pins 4 --files 20
 ```
 
 On an M2 Pro with 32 GiB of memory, macOS 27.3, Xcode 27.3 and Swift 6.4.4,
-the first build took 5.818 s with no cached compile tasks. Subsequent trials
+the first build took 4.757 s with no cached compile tasks. Subsequent trials
 used a warm dependency store and different package and DerivedData paths.
 Both modes ran `swiftdepot --offline --incremental build package . --scheme Client`
 with the same cache and private scratch settings. The control used
@@ -32,14 +32,14 @@ fingerprint and executable output after timing.
 
 | Fresh build | Cache off | Cache on | Compiler hits |
 | --- | ---: | ---: | ---: |
-| 1 | 4.639 s | 4.095 s | 54 / 54 |
-| 2 | 4.714 s | 4.112 s | 54 / 54 |
-| 3 | 4.650 s | 4.151 s | 54 / 54 |
-| 4 | 5.390 s | 4.131 s | 54 / 54 |
-| Median | 4.682 s | 4.122 s | |
+| 1 | 4.084 s | 3.477 s | 54 / 54 |
+| 2 | 4.041 s | 3.482 s | 54 / 54 |
+| 3 | 4.094 s | 3.451 s | 54 / 54 |
+| 4 | 4.001 s | 3.454 s | 54 / 54 |
+| Median | 4.063 s | 3.466 s | |
 
-This saved **12%** of fresh build time in this fixture. A client
-edit took 1.768 s with caching off and 1.802 s with it on. Both executables
+This saved **15%** of fresh build time in this fixture. A client
+edit took 1.829 s with caching off and 1.799 s with it on. Both executables
 printed the new value. The two changed compilation jobs missed as expected.
 A hit count only covers eligible compile jobs. In a small or unchanged
 build the time spent starting Xcode, loading manifests, running scripts
@@ -65,6 +65,12 @@ specific to one worktree. In a separate two-package trial, moving the
 client reduced reuse from 14 hits to 6. Mapping `$(WORKSPACE_DIR)` for
 both Swift and Clang restored all 14 hits after the move.
 
+Generated Clang module maps have a separate path. Xcode can place them
+under `$(PROJECT_TEMP_ROOT)/GeneratedModuleMaps`, outside each target's
+project directory. A miss for one precompiled module can invalidate every
+Swift job that imports it. SwiftDepot maps the intermediates root for
+both compilers, including the alternate spelling of a temporary directory.
+
 After the timing trials, the benchmark copies the client into a different
 worktree, removes the original and recompiles with a changed Swift condition.
 It runs each executable and checks its output, `#fileID` and `#filePath`.
@@ -78,9 +84,9 @@ after changing only DerivedData. The Swift driver had the source and
 workspace mappings but lacked the product and intermediate output
 mappings seen on Xcode 27.3. [Supplying both mappings explicitly](https://github.com/gabriel/swift-depot/actions/runs/52903284278)
 still yielded just 2 of 12 hits after moving the outputs and 12 of 12
-at fixed paths. SwiftDepot leaves these settings to Xcode. For this
-toolchain, keep a stable private scratch and DerivedData path per
-worktree. Run the diagnostic on your runner before estimating savings.
+at fixed paths. The module map fix above targets the intermediate
+directory. On Xcode 26, keep a stable private scratch and DerivedData
+path per worktree. Run the diagnostic before estimating savings.
 
 ```sh
 python3 scripts/benchmark_compiled.py --runs 1 --pins 2 --files 3 --probe-paths
@@ -92,6 +98,12 @@ it clears all build outputs and tests a rebuild at the same paths, then
 changes only DerivedData and only the package directory in turn.
 Compare the hit counts with the same-path result. A passing correctness
 check alone gives no guarantee of a high hit rate.
+
+The last probe creates a C library and a Swift executable that imports
+its header. It changes both private paths, then edits the header without
+changing the Swift source. On Xcode 27.3 the fresh build went from 3 of
+6 hits to 6 of 6 with the intermediate directory mapped. The executable
+printed 42 before the edit and 43 after it.
 
 For ordinary `build package`, SwiftDepot keeps the native SwiftPM backend.
 Forcing compiler caching through `-Xswiftc` on the tested Swift 6.4.4 driver

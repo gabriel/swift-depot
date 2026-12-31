@@ -12,7 +12,44 @@ import tempfile
 import time
 from pathlib import Path
 
-from benchmark import check_revisions, environment, fixture, run
+from benchmark import MANIFEST, check_revisions, environment, fixture, run
+
+
+def check_module_maps(root, binary, cache, env):
+    """Exercise Xcode's generated Clang module map and a Swift importer."""
+    client = root / "Mixed"
+    headers = client / "Sources/CAnswer/include"
+    headers.mkdir(parents=True)
+    (client / "Sources/Mixed").mkdir()
+    (client / "Package.swift").write_text(MANIFEST + """
+let package = Package(name: "Mixed", targets: [
+    .target(name: "CAnswer"),
+    .executableTarget(name: "Mixed", dependencies: ["CAnswer"]),
+])
+""")
+    (headers.parent / "Answer.c").write_text('#include "Answer.h"\n')
+    header = headers / "Answer.h"
+    header.write_text("#define ANSWER 42\n")
+    (client / "Sources/Mixed/main.swift").write_text("import CAnswer\nprint(ANSWER)\n")
+    for step, value in [("prime", 42), ("fresh", 42), ("edit", 43)]:
+        if step == "edit":
+            header.write_text("#define ANSWER 43\n")
+        cmd = [binary, "--cache", cache, "--scratch", root / f"mixed-{step}", "--json-stats"]
+        if step != "prime":
+            cmd.append("--offline")
+        cmd += ["build", "package", ".", "--scheme", "Mixed", "--", "-configuration", "Debug",
+                "-destination", "platform=macOS,arch=arm64", "CODE_SIGNING_ALLOWED=NO"]
+        result = subprocess.run(cmd, env=env, cwd=client, capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise SystemExit(result.stderr)
+        report = json.loads(result.stdout)
+        derived = Path(report["packages_path"]).with_suffix(".DerivedData")
+        product = derived / "Build/Products/Debug/Mixed"
+        if run([product], client, env)[1].strip() != str(value):
+            raise SystemExit("Swift importer did not see the current C header")
+        hits = re.search(r"(?m)^note: (\d+) hits / (\d+) cacheable tasks", result.stderr)
+        count = f"{hits[1]}/{hits[2]}" if hits else "unreported"
+        print(f"Clang module {step} hits={count} value={value}", flush=True)
 
 
 def compiler_settings(log):
@@ -134,6 +171,7 @@ def compare(root, args):
         shutil.rmtree(derived)
         trial("on", "probe", "new-outputs", 1, reuse="base", outputs=root / "other-output")
         trial("on", "probe", "new-packages", 1, outputs=derived)
+        check_module_maps(root, binary, cache, env)
 
 
 if __name__ == "__main__":

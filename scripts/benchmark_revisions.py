@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -91,9 +92,79 @@ let package = Package(name: "{name}", dependencies: [
     return client
 
 
-def compare(root, binary, backend, clients, env, require_hits):
+def leaf_keys(backend, log, source_id):
+    # Leaf has just one source and imports no other fixture targets. This
+    # isolates toolchain and relocation misses from changes in the graph.
+    key = r"(llvmcas://[a-f0-9]+)"
+    if backend == "xcode":
+        pattern = rf"Local cache (?:found|miss) for key: {key} \(in target 'Leaf' "
+    else:
+        pattern = rf"/\^swiftdepot/{source_id}/Sources/Leaf/Leaf.swift': key '{key}'"
+    return set(re.findall(pattern, log))
+
+
+def explain_keys(store, backend, change, first, second):
+    """Read only the fixture's compiler records. Never print paths or option values."""
+    title = f"{backend} Leaf ({change})"
+    if not first or not second:
+        print(f"{title} cache keys unreported")
+        return
+    print(f"{title} shared keys={len(first & second)} before={len(first)} after={len(second)}")
+    if first == second:
+        return
+
+    def cas(action, key):
+        return subprocess.run(["xcrun", "llvm-cas", "--cas", store, "--" + action, key],
+                              check=True, capture_output=True, text=True, timeout=10).stdout
+
+    def commands(keys):
+        result = {}
+        for key in keys:
+            base = cas("ls-node-refs", key).strip()
+            tree = cas("ls-tree", base)
+            blob = re.search(r"(?m)^file (llvmcas://[a-f0-9]+) command-line$", tree)
+            if blob:
+                args = cas("cat-blob", blob[1]).strip("\0").split("\0")
+                if args[0] in ("-c", "-emit-module"):
+                    result[args[0]] = set(args)
+        return result
+
+    def label(arg):
+        option = re.match(r"(?:-Xcc )?(-[a-zA-Z][a-zA-Z0-9-]*)", arg)
+        name = option[1] if option else "input"
+        for part in ("/checkouts/", "/Intermediates.noindex/", "/Products/", ".DerivedData/",
+                     "/debug/", "/First", "/Second", "/^swiftdepot/", "llvmcas://"):
+            if part in arg:
+                return f"{name}({part})"
+        return name
+
+    try:
+        left, right = commands(first - second), commands(second - first)
+        common = sorted(left.keys() & right.keys())
+        if not common:
+            print(f"{title} command records unavailable")
+        for job in common:
+            changed = left[job] ^ right[job]
+            names = sorted({label(arg) for arg in changed})
+            print(f"{title} {job} differing options: {', '.join(names) or 'none'}")
+            maps = [arg.split()[-1] for arg in changed
+                    if arg.startswith("-explicit-swift-module-map-file llvmcas://")]
+            if len(maps) == 2:
+                a, b = [{m["moduleName"]: m for m in json.loads(cas("cat-blob", key))} for key in maps]
+                all_modules = a.keys() | b.keys()
+                diff = [k for k in all_modules if a.get(k) != b.get(k)]
+                fields = [f for f in ("moduleCacheKey", "modulePath", "clangModuleMapPath")
+                          if any(a.get(k, {}).get(f) != b.get(k, {}).get(f) for k in diff)]
+                print(f"{title} {job} changed modules: {len(diff)}/{len(all_modules)} {','.join(fields)}")
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        # Internal record formats vary. Actual build and product checks stay mandatory.
+        print(f"{title} compiler record inspection unavailable")
+
+
+def compare(root, binary, backend, clients, env, require_hits, explain):
     cache = root / "cache"
     ids = {}
+    keys = {}
 
     def build(step, client, value="41", number=42, alternate=False, offline=False):
         lock = (client / "Package.resolved").read_bytes()
@@ -122,6 +193,8 @@ def compare(root, binary, backend, clients, env, require_hits):
         packages = Path(report["packages_path"])
         check_revisions(packages, client, lock, len(revisions))
         items = {d["identity"]: d for d in report["stats"]["build"]["dependencies"]}
+        if explain and step in ("first", "second", "flags"):
+            keys[step] = leaf_keys(backend, process.stderr, items["leaf"]["source_id"])
         if {k: v["revision"] for k, v in items.items()} != revisions:
             raise SystemExit("Reported build inputs do not match the lock")
         for identity, dep in items.items():
@@ -156,11 +229,16 @@ def compare(root, binary, backend, clients, env, require_hits):
     first, second, changed, fork, transitive, header = clients
     graph, key, _ = build("first", first)
     other_graph, shared_key, shared = build("second", second)
+    store = cache / "CompilationCache.noindex" / ("builtin" if backend == "xcode" else "swiftpm")
+    if explain:
+        explain_keys(store, backend, "clients", keys["first"], keys["second"])
     _, updated_key, updated = build("revision", changed)
     _, fork_key, forked = build("fork", fork)
     _, parent_key, parent = build("import", transitive, value="new")
     _, header_key, header_counts = build("header", header, number=48)
     _, flag_key, flags = build("flags", second, alternate=True, offline=True)
+    if explain:
+        explain_keys(store, backend, "flags", keys["second"], keys["flags"])
     _, original_key, original = build("return", second, offline=True)
     if graph == other_graph:
         raise SystemExit("The two clients must have different graphs")
@@ -189,6 +267,7 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path("target/release/swiftdepot"))
     parser.add_argument("--backend", choices=("xcode", "swiftpm", "both"), default="both")
     parser.add_argument("--require-hits", action="store_true", help="Require complete cross-project reuse")
+    parser.add_argument("--explain-keys", action="store_true", help="Compare the compiler inputs for Leaf")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="SwiftDepot revisions ") as tmp:
@@ -201,7 +280,7 @@ def main():
             ("Transitive", revision, "1.0.1"),
             ("Header", edited, "1.0.0"))]
         for backend in (["xcode", "swiftpm"] if args.backend == "both" else [args.backend]):
-            compare(root, binary, backend, clients, env, args.require_hits)
+            compare(root, binary, backend, clients, env, args.require_hits, args.explain_keys)
 
 
 if __name__ == "__main__":

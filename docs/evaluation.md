@@ -50,6 +50,15 @@ to isolate a backend. Reuse depends on the toolchain. See the
 [older Xcode measurements](#compiled-builds) before enabling strict hit
 checks on a runner.
 
+The [Xcode 26.6 and Swift 6.3.3 run](https://github.com/gabriel/swift-depot/actions/runs/53040456821)
+produced the expected outputs but replayed just 1 of 3 Kit jobs in the
+second Xcode client and 0 of 2 in SwiftPM. Use `--explain-keys` to compare
+the compiler inputs for Leaf, which has a single Swift file and no package
+imports. The diagnostic checks both the client change and the flag change.
+When the toolchain exposes the records through `llvm-cas`, it lists differing
+options and module counts without printing the compiler command or local
+paths. The diagnostic only inspects this temporary benchmark's store.
+
 #### How the key works
 
 Each verified checkout already has a source ID derived from the exact HTTPS

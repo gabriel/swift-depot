@@ -346,12 +346,32 @@ let package = Package(name: "AppCore", products: [
 "#;
     fs::write(&manifest, local).unwrap();
     fs::write(&source, "public let value = 1").unwrap();
+    let build = |scratch: &str, offline: bool, expected: &str| {
+        let mut cmd = f.command(env!("CARGO_BIN_EXE_swiftdepot"));
+        cmd.args(["--cache", "compiled", "--scratch", scratch, "--json-stats"]);
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.args(["build", "xcode", "App.xcodeproj", "--scheme", "App"]);
+        let out: Value = serde_json::from_str(&checked(cmd.output().unwrap())).unwrap();
+        assert_eq!(out["stats"]["build"]["combined_resolution"], !offline);
+        let product = PathBuf::from(out["packages_path"].as_str().unwrap())
+            .with_extension("DerivedData")
+            .join("Build/Products/Debug/App");
+        assert_eq!(checked(Command::new(product).output().unwrap()), expected);
+        out
+    };
     let empty: Value = serde_json::from_str(&checked(
         f.xcode("first", false).arg("--json").output().unwrap(),
     ))
     .unwrap();
     assert_eq!(empty["pin_count"], 0);
     checked(f.xcode("second", true).output().unwrap());
+    let compiled = build("new", false, "1");
+    assert_eq!(compiled["fingerprint"], empty["fingerprint"]);
+    fs::write(&source, "public let value = 2").unwrap();
+    let changed = build("fresh", true, "2");
+    assert_eq!(changed["fingerprint"], empty["fingerprint"]);
     assert!(!f.lock.exists() && !core.join("Package.resolved").exists());
 
     fs::write(
@@ -379,6 +399,8 @@ let package = Package(name: "AppCore", products: [
     );
     let original = fs::read(core.join("Package.resolved")).unwrap();
     let cold = report(&mut f.xcode("first", false));
+    let compiled = build("new", false, "42");
+    assert_eq!(compiled["pin_count"], 1);
     fs::remove_dir_all(root.join("Kit")).unwrap();
     let warm = report(&mut f.xcode("second", true));
     assert_eq!(cold["fingerprint"], warm["fingerprint"]);

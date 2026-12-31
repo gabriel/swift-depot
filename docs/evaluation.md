@@ -8,6 +8,62 @@ and won both cold comparisons below.
 
 ## Performance
 
+### Compiled builds
+
+Run the [Xcode package benchmark](../scripts/benchmark_compiled.py) on
+Apple Silicon from the repository root. It creates Git repositories locally,
+builds one executable package with four library dependencies, and removes
+the remotes after the first build.
+
+```sh
+mise exec -- cargo build --locked --release
+python3 scripts/benchmark_compiled.py --runs 4 --pins 4 --files 20
+```
+
+On an M2 Pro with 32 GiB of memory, macOS 27.3, Xcode 27.3 and Swift 6.4.4,
+the first build took 5.124 s with no cached compile tasks. Subsequent trials
+used a warm dependency store and different package and DerivedData paths.
+Both modes ran `swiftdepot --offline --incremental build package . --scheme Client`
+with the same cache and private scratch settings. The control used
+`--no-compiler-cache` and `COMPILATION_CACHE_ENABLE_CACHING=NO`. Trial order
+alternated. The timer includes CLI startup, verification, Xcode and linking.
+The script checks the lockfile, all workspace revisions, the dependency
+fingerprint and executable output after timing.
+
+| Fresh build | Cache off | Cache on | Compiler hits |
+| --- | ---: | ---: | ---: |
+| 1 | 4.410 s | 3.650 s | 54 / 54 |
+| 2 | 4.088 s | 3.513 s | 54 / 54 |
+| 3 | 4.051 s | 3.464 s | 54 / 54 |
+| 4 | 4.238 s | 3.669 s | 54 / 54 |
+| Median | 4.163 s | 3.582 s | |
+
+This saved **14%** of fresh build time in this fixture. A final client
+edit took 1.961 s with caching off and 1.964 s with it on. Both executables
+printed the new value. The two changed compilation jobs missed as expected.
+A hit count only covers eligible compile jobs. In a small or unchanged
+build the time spent starting Xcode, loading manifests, running scripts
+and linking can dominate. Measure your workload before choosing a backend.
+
+The cache stores compiler results. Each build uses a private workspace
+and native build database. A new graph can resolve and compile in a
+single process at its final path. A failed first build removes that new
+workspace without publishing a graph. When an existing workspace survives
+a cache clear, a separate resolver reconstructs the receipt inputs before
+SwiftDepot checks the surviving files. A failed build never deletes an
+existing workspace. Build scripts still run with the caller's privileges.
+
+Xcode sometimes uses `/var` in prefix mappings and `/private/var` for the
+same Swift package sources. In a two-package test this produced 6 hits out
+of 14 even when all inputs were unchanged. After checking that the shorter
+system path resolves to the private package directory, SwiftDepot supplies
+the alternate source mapping too. The same test then reported 14 hits.
+
+For ordinary `build package`, SwiftDepot keeps the native SwiftPM backend.
+Forcing compiler caching through `-Xswiftc` on the tested Swift 6.4.4 driver
+reproduced [SwiftPM issue #10562](https://github.com/swiftlang/swift-package-manager/issues/10562).
+Use the explicit Xcode scheme form for a compatible standalone package.
+
 ### Incremental builds in v0.2.2
 
 On the M2 Pro described below, a warm standalone package spent most of
@@ -120,6 +176,7 @@ Include the cost of saving and restoring a CI cache before deciding to keep it.
 | Workspace integrity (`src/store.rs`) | Hashes cover paths, bytes, executable bits and relative symlink targets. Private copies isolate edits. | Empty directories and Git's mutable index are excluded. Git objects and configuration are included, so different Git storage representations can invalidate a receipt even for the same revision. |
 | Native boundary (`src/swiftpm.rs`) | The resolver owns manifest evaluation and remote archive checksums. The CLI now applies identical path checks before caching and replaying artifact records. | Workspace state is coupled to SwiftPM v7. A new layout should fail closed until tested. A local digest cannot authenticate a cache supplied by an untrusted writer. |
 | Concurrency (`src/main.rs`) | Locks guard each destination, graph fill, source and artifact. Processes waiting for a fill now release the graph lock before copying an already published result. | Each process owns its worker pool. Several simultaneous worktrees can still compete for disk bandwidth. Never clear a live cache. |
+| Native builds (`src/build.rs`) | A locked Xcode or SwiftPM build can fill the dependency cache in one invocation. Prefix mappings allow Xcode to replay compiler output across private directories. | Xcode still loads the package graph. A cold fill holds the graph lock through the first build. Linked products, script results and DerivedData stay in the worktree. |
 | Integration and releases | Tests cover offline restores, corruption, failed publication, concurrent worktrees, cache eviction and a Swift build after removing the remote. CI also runs the archived executable against two packages. | CI tests a generated XCFramework and a two-project workspace on the oldest and newest eligible Xcodes installed on the runner. The archive is seeded locally, so the test excludes HTTP and authentication. |
 
 The review reproduced a stale hit by adding `Package@swift-6.swift` with
@@ -172,7 +229,11 @@ driver and frontend, their file metadata, host version, architecture and
 SDK settings. A miss runs `swift --version` and checks the selection again
 before recording a result. A wrapper, a custom toolchain or a driver
 override bypasses the hint. Xcode projects keep their existing lookup via
-`xcode-select` and the selected Xcode's version property list.
+`xcode-select` and the selected Xcode's version property list. SwiftDepot
+reads the XML in process and falls back to `xcodebuild -version` for
+unrecognized layouts. It retains parsed local package references only for
+the current invocation, keyed by the project bytes. It still rereads the
+project, referenced manifests, lockfile and scheme inputs.
 
 With `--incremental`, SwiftDepot records a small set of digests in
 `<scratch>/<graph_id>.verified` under the private workspace lock. Each
@@ -181,7 +242,11 @@ and file metadata. The scan includes device, inode, size, mode and
 nanosecond modification and change times. As in a normal restore, it
 ignores empty directories and Git's mutable index.
 
-- The first run performs full verification. Subsequent runs still validate
+- The first run takes each file's metadata from the same open file used
+  for content verification. Later metadata scans distribute directories
+  across the worker pool and sort paths in the same order as the full walk.
+  This preserves existing verification hints and content digests.
+- Subsequent runs still validate
   workspace records, locked pins and symlink containment. Missing or changed
   entries trigger a full check of the affected tree.
 - A metadata match assumes a trusted local filesystem whose file identities
@@ -202,8 +267,10 @@ to reject it and SwiftDepot to leave no usable graph. A second manifest
 specifies the correct checksum. After native resolution, the test removes
 the Git remote and download cache, restores offline into a new scratch
 directory, builds the client, checks that it prints `42` and confirms an
-edit to the restored framework is detected. The test also builds a standalone SwiftPM
-client with a symlink to a local XCFramework. It moves the client, restores
+edit to the restored framework is detected. A second cache exercises
+`build xcode` with one cold build, a new offline workspace and an edit
+that makes the executable print `43`. The test also builds a standalone
+SwiftPM client with a symlink to a local XCFramework. It moves the client, restores
 offline and checks the executable's output and fingerprint after compilation.
 The optional payload pads the compiled library. The benchmark excludes compilation and ZIP creation.
 

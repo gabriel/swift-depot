@@ -51,7 +51,6 @@ pub struct Records {
 
 pub struct Graph {
     pub id: String,
-    pub toolchain_version: Vec<u8>,
     pub pins: Vec<Pin>,
     manifest: (PathBuf, Vec<u8>),
     additional_inputs: Vec<String>,
@@ -305,7 +304,6 @@ impl Input {
         inputs.extend(additional_inputs.iter().map(String::as_bytes));
         Ok(Graph {
             id: key(&inputs),
-            toolchain_version: version,
             pins,
             manifest: (manifest, bytes),
             additional_inputs,
@@ -581,7 +579,6 @@ fn versioned_manifests_are_rechecked_during_restore() {
     fs::write(&lock, "").unwrap();
     let graph = Graph {
         id: String::new(),
-        toolchain_version: vec![],
         pins: vec![],
         manifest: (file, vec![]),
         additional_inputs: vec![],

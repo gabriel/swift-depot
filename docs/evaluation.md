@@ -76,9 +76,11 @@ Compiler hits vary between Xcodes. On the [Xcode 26.6 runner](https://github.com
 the smaller fixture reused 14 of 14 jobs at fixed paths and 4 of 14
 after changing only DerivedData. The Swift driver had the source and
 workspace mappings but lacked the product and intermediate output
-mappings seen on Xcode 27.3. SwiftDepot now supplies those two mappings
-explicitly on Xcode 26 using the version already read for the graph.
-Run the diagnostic on your runner before estimating savings from reuse.
+mappings seen on Xcode 27.3. [Supplying both mappings explicitly](https://github.com/gabriel/swift-depot/actions/runs/52903284278)
+still yielded just 2 of 12 hits after moving the outputs and 12 of 12
+at fixed paths. SwiftDepot leaves these settings to Xcode. For this
+toolchain, keep a stable private scratch and DerivedData path per
+worktree. Run the diagnostic on your runner before estimating savings.
 
 ```sh
 python3 scripts/benchmark_compiled.py --runs 1 --pins 2 --files 3 --probe-paths

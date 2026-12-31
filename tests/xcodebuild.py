@@ -18,16 +18,37 @@ if "FIXTURE_GIT_CONFIG" in os.environ:
 if "FIXTURE_WORKSPACE" in os.environ:
     if "-project" in sys.argv or "-workspace" not in sys.argv or sys.argv[sys.argv.index("-workspace") + 1] != os.environ["FIXTURE_WORKSPACE"]:
         sys.exit("Expected -workspace instead of -project")
-for flag in ("-onlyUsePackageVersionsFromResolvedFile", "-skipPackageUpdates", "-resolvePackageDependencies"):
+for flag in ("-onlyUsePackageVersionsFromResolvedFile", "-skipPackageUpdates"):
     if flag not in sys.argv:
         sys.exit(f"Missing {flag}")
 root = Path(sys.argv[sys.argv.index("-clonedSourcePackagesDirPath") + 1])
-with Path("resolutions").open("a") as log:
-    print(root, file=log)
+building = sys.argv[-1] == "build"
+if building:
+    if "-resolvePackageDependencies" in sys.argv or "-disableAutomaticPackageResolution" not in sys.argv:
+        sys.exit("Expected a single locked build")
+    with Path("builds").open("a") as log:
+        print(json.dumps(sys.argv[1:]), file=log)
+    print("Native build output")
+elif "-resolvePackageDependencies" in sys.argv:
+    with Path("resolutions").open("a") as log:
+        print(root, file=log)
+else:
+    sys.exit("Expected a resolution or a build")
 path = root / "workspace-state.json"
 state = json.loads(path.read_text())
 dependency = state["object"]["dependencies"][0]
 binary = root / "artifacts/kit/Kit/Kit.xcframework"
+failure = os.getenv("FIXTURE_FAILURE")
+if building and binary.is_dir():
+    # A warm native build receives an expanded, validated workspace.
+    if state["object"]["artifacts"][0]["path"] != str(binary):
+        sys.exit("Stale artifact path")
+    if failure == "exit":
+        sys.exit(42)
+    if failure == "revision":
+        dependency["state"]["checkoutState"]["revision"] = "0" * 40
+        path.write_text(json.dumps(state))
+    sys.exit(0)
 binary.mkdir(parents=True)
 (binary / "Info.plist").write_text(os.getenv("FIXTURE_CONTENT", "verified"))
 (binary / "Current").symlink_to("Info.plist")
@@ -37,7 +58,6 @@ state["object"]["artifacts"] = [{
     "packageRef": dependency["packageRef"],
     "targetName": "Kit",
 }]
-failure = os.getenv("FIXTURE_FAILURE")
 if "FIXTURE_PREBUILT" in os.environ:
     library = root / "prebuilts/kit/1.0.0/swift-macos-MacroSupport"
     library.mkdir(parents=True)

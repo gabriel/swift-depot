@@ -10,7 +10,7 @@ impl Fixture {
         cmd
     }
 
-    fn inventory(&self, args: &[&str]) -> Value {
+    pub(super) fn inventory(&self, args: &[&str]) -> Value {
         let text = checked(self.cache(args).output().unwrap());
         let inventory: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(inventory["schema_version"], 1);

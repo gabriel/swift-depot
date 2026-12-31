@@ -11,6 +11,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use serde_json::{Value, json};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -23,6 +24,9 @@ pub enum Input {
         project: PathBuf,
         #[arg(long)]
         scheme: String,
+        /// Extra native arguments for the build subcommand.
+        #[arg(last = true, value_name = "BUILD_ARG")]
+        extra: Vec<OsString>,
     },
     /// Restore a standalone Package.swift using its sibling Package.resolved, if present.
     Package {
@@ -30,6 +34,12 @@ pub enum Input {
         /// Also track a local dependency relative to the package directory. Repeat for each path.
         #[arg(long = "local-package", value_name = "PATH")]
         local_packages: Vec<PathBuf>,
+        /// Use Xcode to resolve and build a standalone package scheme.
+        #[arg(long)]
+        scheme: Option<String>,
+        /// Extra native arguments for the build subcommand.
+        #[arg(last = true, value_name = "BUILD_ARG")]
+        extra: Vec<OsString>,
     },
 }
 
@@ -154,7 +164,7 @@ fn additional_inputs(
 // Native manifest evaluation can run Git in the project's own checkout,
 // too. A newly spawned fsmonitor daemon can inherit SwiftPM's pipes and
 // keep resolution waiting. Append the override to preserve caller settings.
-fn run_resolver(command: &mut Command) -> Result<()> {
+pub fn run_native(command: &mut Command) -> Result<()> {
     let count = env::var("GIT_CONFIG_COUNT").unwrap_or_default();
     let index = if count.is_empty() {
         0
@@ -175,9 +185,38 @@ fn run_resolver(command: &mut Command) -> Result<()> {
 }
 
 impl Input {
+    pub fn extra(&self) -> &[OsString] {
+        match self {
+            Self::Xcode { extra, .. } | Self::Package { extra, .. } => extra,
+        }
+    }
+
+    pub fn is_xcode(&self) -> bool {
+        !matches!(self, Self::Package { scheme: None, .. })
+    }
+
+    fn check_package_directory(directory: &Path) -> Result<()> {
+        // xcodebuild infers its input from the current directory. Refuse
+        // directories where a project or workspace could take precedence.
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                ensure!(
+                    !ext.eq_ignore_ascii_case("xcodeproj")
+                        && !ext.eq_ignore_ascii_case("xcworkspace"),
+                    "ambiguous package scheme in {}. Use the xcode command with an explicit project or workspace",
+                    directory.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn graph(&self, cache: &Path, timing: &Timings) -> Result<Graph> {
         let (manifest, lockfile, scheme, version) = match self {
-            Self::Xcode { project, scheme } => (
+            Self::Xcode {
+                project, scheme, ..
+            } => (
                 if workspace::is_workspace(project) {
                     project.join("contents.xcworkspacedata")
                 } else {
@@ -191,13 +230,30 @@ impl Input {
                 scheme.as_str(),
                 timing.toolchain.measure(toolchain::xcode)?,
             ),
-            Self::Package { directory, .. } => (
-                directory.join("Package.swift"),
-                directory.join("Package.resolved"),
-                "",
-                timing.toolchain.measure(|| toolchain::swift(cache))?,
-            ),
+            Self::Package {
+                directory, scheme, ..
+            } => {
+                let (scheme, version) = match scheme {
+                    Some(scheme) => {
+                        Self::check_package_directory(directory)?;
+                        (scheme.as_str(), timing.toolchain.measure(toolchain::xcode)?)
+                    }
+                    None => ("", timing.toolchain.measure(|| toolchain::swift(cache))?),
+                };
+                (
+                    directory.join("Package.swift"),
+                    directory.join("Package.resolved"),
+                    scheme,
+                    version,
+                )
+            }
         };
+        if self.is_xcode() {
+            ensure!(
+                !scheme.trim().is_empty() && !scheme.starts_with('-'),
+                "invalid Xcode scheme"
+            );
+        }
         let user = PathBuf::from(env::var_os("HOME").context("missing HOME")?);
         ensure!(
             env::var_os("SWIFTPM_MIRROR_CONFIG").is_none()
@@ -227,6 +283,15 @@ impl Input {
             env::consts::ARCH.as_bytes(),
             toolchains.as_encoded_bytes(),
         ];
+        if matches!(
+            self,
+            Self::Package {
+                scheme: Some(_),
+                ..
+            }
+        ) {
+            inputs.push(b"xcode-package-scheme-v1");
+        }
         // Preserve existing graph IDs for explicit locks. A change in the
         // source of truth requires native revalidation, even for equal pins.
         match &resolved.source {
@@ -247,41 +312,66 @@ impl Input {
         })
     }
 
+    pub fn xcode_command(&self, packages: &Path) -> Result<Option<Command>> {
+        let mut cmd = Command::new("xcodebuild");
+        let scheme = match self {
+            Self::Xcode {
+                project, scheme, ..
+            } => {
+                let selector = if workspace::is_workspace(project) {
+                    "-workspace"
+                } else {
+                    "-project"
+                };
+                cmd.arg(selector).arg(project);
+                scheme
+            }
+            Self::Package {
+                directory,
+                scheme: Some(scheme),
+                ..
+            } => {
+                Self::check_package_directory(directory)?;
+                cmd.current_dir(directory);
+                scheme
+            }
+            Self::Package { scheme: None, .. } => return Ok(None),
+        };
+        cmd.arg("-scheme")
+            .arg(scheme)
+            .arg("-clonedSourcePackagesDirPath")
+            .arg(packages)
+            .args([
+                "-onlyUsePackageVersionsFromResolvedFile",
+                "-skipPackageUpdates",
+            ]);
+        if env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+            cmd.args(["-packageAuthorizationProvider", "netrc"]);
+        }
+        Ok(Some(cmd))
+    }
+
     pub fn resolve(&self, packages: &Path) -> Result<()> {
-        match self {
-            Self::Xcode { project, scheme } => {
-                let derived = tempfile::tempdir_in(packages.parent().unwrap())?;
-                let mut xcode = Command::new("xcodebuild");
+        if let Some(mut xcode) = self.xcode_command(packages)? {
+            let derived = tempfile::tempdir_in(packages.parent().unwrap())?;
+            run_native(
                 xcode
-                    .arg(if workspace::is_workspace(project) {
-                        "-workspace"
-                    } else {
-                        "-project"
-                    })
-                    .arg(project)
-                    .arg("-scheme")
-                    .arg(scheme)
                     .arg("-derivedDataPath")
                     .arg(derived.path())
-                    .arg("-clonedSourcePackagesDirPath")
-                    .arg(packages)
-                    .args([
-                        "-onlyUsePackageVersionsFromResolvedFile",
-                        "-skipPackageUpdates",
-                    ]);
-                if env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
-                    xcode.args(["-packageAuthorizationProvider", "netrc"]);
-                }
-                run_resolver(xcode.arg("-resolvePackageDependencies"))
-            }
-            Self::Package { directory, .. } => run_resolver(
+                    .arg("-resolvePackageDependencies"),
+            )
+        } else {
+            let Self::Package { directory, .. } = self else {
+                unreachable!()
+            };
+            run_native(
                 Command::new("swift")
                     .args(["package", "--package-path"])
                     .arg(directory)
                     .arg("--scratch-path")
                     .arg(packages)
                     .args(["--force-resolved-versions", "resolve"]),
-            ),
+            )
         }
     }
 }

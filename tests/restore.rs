@@ -545,3 +545,6 @@ mod toolchain;
 
 #[path = "restore/incremental.rs"]
 mod incremental;
+
+#[path = "restore/build.rs"]
+mod build;

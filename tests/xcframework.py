@@ -124,9 +124,31 @@ let package = Package(name: "BinaryKit",
     pin(checksum)
     original = lock.read_bytes()
     cold = json.loads(run(*cli, "--scratch", "first", *selector))
+    build_cli = [binary, "--cache", "compiled", "--json-stats", "--incremental"]
+    options = ["-configuration", "Debug", "-destination", "platform=macOS,arch=arm64"]
+
+    def build_client(scratch, expected, *, offline):
+        args = [*build_cli, "--scratch", scratch]
+        if offline:
+            args.append("--offline")
+        result = json.loads(run(*args, "build", *selector, "--", *options))
+        stats = result["stats"]["build"]
+        product = Path(result["packages_path"]).with_suffix(".DerivedData") / "Build/Products/Debug/Client"
+        if (run(product) != expected or lock.read_bytes() != original
+                or stats["combined_resolution"] == offline
+                or Path(stats["compiler_cache"]) != root / "compiled/CompilationCache.noindex"
+                or result["fingerprint"] != cold["fingerprint"]):
+            raise SystemExit("Unexpected compiled client, graph or build settings")
+
+    build_client("compiled first", "42", offline=False)
     shutil.rmtree(repo)
     shutil.rmtree(cache)
     archive.unlink()
+    build_client("compiled second", "42", offline=True)
+    (root / "main.swift").write_text("import Answer\nprint(answer() + 1)\n")
+    build_client("compiled second", "43", offline=True)
+    (root / "main.swift").write_text("import Answer\nprint(answer())\n")
+    print("Verified cold, offline and edited builds with private outputs and a shared compiler cache")
     warm = json.loads(run(*cli, "--scratch", "second", "--offline", *selector))
     if (
         warm["fingerprint"] != cold["fingerprint"]
@@ -230,9 +252,11 @@ let package = Package(name: "App", platforms: [.macOS(.v15)],
         or any((packages / "artifacts").rglob("*.xcframework"))
     ):
         raise SystemExit("Expected the local XCFramework in the current checkout")
-    run("swift", "build", "--package-path", moved, "--scratch-path", packages, "--force-resolved-versions")
+    built = json.loads(run(*cli, "--scratch", "moved", "--offline", "build", "package", moved,
+                           "--local-package", ".", "--", "--product", "LocalClient"))
     if (run(packages / "debug/LocalClient") != "43"
             or (moved / "Package.resolved").read_bytes() != original
+            or built["fingerprint"] != warm["fingerprint"] or "compiler_cache" in built["stats"]["build"]
             or json.loads(run(*replay))["fingerprint"] != warm["fingerprint"]):
         raise SystemExit("The local binary client or its workspace changed unexpectedly")
     print("Built and ran LocalClient after relocating its local XCFramework")

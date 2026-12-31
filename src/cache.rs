@@ -71,6 +71,8 @@ struct Inventory {
     artifacts: Vec<Object>,
     logical_bytes: u64,
     prunable_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compiler_cache_bytes: Option<u64>,
 }
 
 fn valid_id(name: &str) -> bool {
@@ -239,6 +241,18 @@ impl Inventory {
                 prunable_bytes += object.logical_bytes;
             }
         }
+        // The compiler manages its own store. Report it separately on
+        // inspection, never include it in the dependency prune plan.
+        let compiler = cache.join("CompilationCache.noindex");
+        let compiler_cache_bytes = if operation == "inspect" && compiler.try_exists()? {
+            ensure!(
+                compiler.symlink_metadata()?.is_dir(),
+                "expected a private compiler cache directory"
+            );
+            Some(logical_size(&compiler)?)
+        } else {
+            None
+        };
         Ok(Self {
             schema_version: 1,
             operation,
@@ -247,6 +261,7 @@ impl Inventory {
             artifacts,
             logical_bytes,
             prunable_bytes,
+            compiler_cache_bytes,
         })
     }
 
@@ -313,6 +328,9 @@ impl Inventory {
             self.artifacts.len(),
             self.logical_bytes
         );
+        if let Some(bytes) = self.compiler_cache_bytes {
+            println!("Compiler cache: {bytes} additional logical bytes (managed by Xcode)");
+        }
         for graph in &self.graphs {
             println!(
                 "{}  {} pins, {} missing sources, artifacts {}{}",

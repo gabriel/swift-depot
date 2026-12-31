@@ -59,6 +59,13 @@ of 14 even when all inputs were unchanged. After checking that the shorter
 system path resolves to the private package directory, SwiftDepot supplies
 the alternate source mapping too. The same test then reported 14 hits.
 
+After the timing trials, the benchmark copies the client into a different
+worktree, removes the original and recompiles with a changed Swift condition.
+It runs each executable and checks its output, `#fileID` and `#filePath`.
+On Xcode 27.3, project prefix mapping preserved `Client/main.swift` as
+the file ID and produced `/^src/Sources/Client/main.swift` as the path.
+The control without mapping reported the new physical source location.
+
 For ordinary `build package`, SwiftDepot keeps the native SwiftPM backend.
 Forcing compiler caching through `-Xswiftc` on the tested Swift 6.4.4 driver
 reproduced [SwiftPM issue #10562](https://github.com/swiftlang/swift-package-manager/issues/10562).

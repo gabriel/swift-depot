@@ -23,7 +23,7 @@ def compare(root, args):
     source = client / "Sources/Client/main.swift"
     fingerprint = None
 
-    def trial(mode, kind, n, expected):
+    def trial(mode, kind, n, expected, *settings):
         nonlocal fingerprint
         # Change both the scratch and DerivedData paths on every fresh build.
         folder = root / f"{mode}-{n}"
@@ -37,6 +37,7 @@ def compare(root, args):
                 "-destination", "platform=macOS,arch=arm64", "CODE_SIGNING_ALLOWED=NO"]
         if mode == "off":
             cmd.append("COMPILATION_CACHE_ENABLE_CACHING=NO")
+        cmd.extend(settings)
         start = time.perf_counter()
         process = subprocess.run(cmd, env=env, cwd=client, text=True, capture_output=True, check=False)
         elapsed = time.perf_counter() - start
@@ -55,8 +56,17 @@ def compare(root, args):
                 or (kind != "prime" and (stats["native_resolution"] or stats["fetched_pins"]))):
             raise SystemExit(f"Unexpected graph or build state: {report}")
         product = packages.with_suffix(".DerivedData") / "Build/Products/Debug/Client"
-        if run([product], client, env)[1].strip() != str(expected):
-            raise SystemExit("Unexpected client output")
+        output = run([product], client, env)[1].splitlines()
+        if kind == "relocate":
+            if len(output) != 3 or output[1] != "Client/main.swift":
+                raise SystemExit(f"Unexpected file identity: {output}")
+            path = Path(output[2])
+            mapped = mode == "on" and path == Path("/^src/Sources/Client/main.swift")
+            if not mapped and path.resolve() != (client / "Sources/Client/main.swift").resolve():
+                raise SystemExit(f"Stale or unexpected source path: {path}")
+            output = output[:1]
+        if output != [str(expected)]:
+            raise SystemExit(f"Unexpected client output: {output}")
         hits = re.search(r"(?m)^note: (\d+) hits / (\d+) cacheable tasks", process.stderr)
         reuse = f"{hits[1]}/{hits[2]}" if hits else "unreported"
         print(f"{kind} {n} cache={mode} {elapsed:.3f}s hits={reuse}", flush=True)
@@ -76,6 +86,21 @@ def compare(root, args):
     source.write_text("import Kit0\nprint(Kit0.value0 + 1)\n")
     for mode in samples:
         trial(mode, "edit", args.runs, 1)
+
+    # Outside the timing comparison, move the checkout and change a compiler
+    # setting. A valid cache hit must preserve the new program's behavior.
+    source.write_text(
+        "import Kit0\n#if ALTERNATE\nprint(Kit0.value0 + 2)\n#else\n"
+        "print(Kit0.value0 + 1)\n#endif\nprint(#fileID)\nprint(#filePath)\n"
+    )
+    trial("on", "relocate", "origin", 1)
+    moved = root / "new worktree" / "Client"
+    shutil.copytree(client, moved, ignore=shutil.ignore_patterns(".build", ".swiftpm"))
+    shutil.rmtree(client)
+    client = moved
+    trial("on", "relocate", "copy", 1)
+    trial("on", "relocate", "flags", 2, "SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG ALTERNATE")
+    trial("off", "relocate", "native-path", 1)
 
 
 if __name__ == "__main__":

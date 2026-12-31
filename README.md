@@ -122,6 +122,11 @@ compilation cache and maps machine-specific source and output prefixes.
 The build system still runs dependency analysis, scripts and linking as
 needed. Build databases, writable checkouts and app bundles stay private.
 
+Prefix mapping can change the value of Swift's `#filePath` to a virtual
+path such as `/^src/Sources/Client/main.swift`. Use `#fileID` for diagnostics.
+If your code uses source paths to open files, use `--no-compiler-cache` to
+leave the project's path settings intact.
+
 - Use `build --cache-remarks xcode …` to see compiler diagnostics. Cache hit
   counts depend on the selected Xcode, build settings and cache contents.
 - Use `build --no-compiler-cache xcode …` to keep the project's own compiler

@@ -140,8 +140,8 @@ fn additional_inputs(
     manifest: &Path,
     bytes: &[u8],
     local_paths: &[PathBuf],
+    mut locals: Packages,
 ) -> Result<(Vec<String>, Packages)> {
-    let mut locals = Packages::default();
     let mut inputs = if manifest.ends_with("contents.xcworkspacedata") {
         workspace::inputs(manifest, bytes, &mut locals)?
     } else if manifest.ends_with("Package.swift") {
@@ -270,7 +270,8 @@ impl Input {
         };
         local_paths.sort_unstable();
         local_paths.dedup();
-        let (additional_inputs, locals) = additional_inputs(&manifest, &bytes, &local_paths)?;
+        let (additional_inputs, locals) =
+            additional_inputs(&manifest, &bytes, &local_paths, Packages::default())?;
         let resolved = Lockfile::read(&lockfile, local_lockfile(&manifest, &locals))?;
         let pins = resolved.pins()?;
         let toolchains = env::var_os("TOOLCHAINS").unwrap_or_default();
@@ -390,8 +391,12 @@ impl Graph {
             )? == self.resolved,
             "Package.resolved changed during restore"
         );
-        let (inputs, locals) =
-            additional_inputs(&self.manifest.0, &self.manifest.1, &self.local_paths)?;
+        let (inputs, locals) = additional_inputs(
+            &self.manifest.0,
+            &self.manifest.1,
+            &self.local_paths,
+            self.locals.for_recheck(),
+        )?;
         ensure!(
             inputs == self.additional_inputs && locals == self.locals,
             "project, scheme or package manifest changed during restore"

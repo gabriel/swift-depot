@@ -55,6 +55,8 @@ fn combines_cold_resolution_and_build_without_sharing_private_outputs() {
             let key = format!("{language}_OTHER_PREFIX_MAPPINGS=");
             let mappings = args.iter().find_map(|arg| arg.strip_prefix(&key)).unwrap();
             assert!(mappings.starts_with(r#"$(inherited) "$(WORKSPACE_DIR)=/^workspace""#));
+            assert!(!mappings.contains("PROJECT_TEMP_DIR"));
+            assert!(!mappings.contains("BUILT_PRODUCTS_DIR"));
             assert_eq!(
                 mappings.contains("/private$(PROJECT_DIR)=/^src"),
                 packages.starts_with("/private/var") || packages.starts_with("/private/tmp")
@@ -79,6 +81,22 @@ fn combines_cold_resolution_and_build_without_sharing_private_outputs() {
         "--apply",
     ]);
     assert_eq!(fs::read(cache.join("compiler.data")).unwrap(), b"keep");
+}
+
+#[test]
+fn xcode_26_also_maps_private_output_paths() {
+    let f = Fixture::new();
+    report(
+        f.build("a", &[])
+            .env("FIXTURE_XCODE", "Xcode 26.6\nBuild version 17F113"),
+    );
+    let args = &f.builds()[0];
+    for language in ["SWIFT", "CLANG"] {
+        let key = format!("{language}_OTHER_PREFIX_MAPPINGS=");
+        let maps = args.iter().find_map(|arg| arg.strip_prefix(&key)).unwrap();
+        assert!(maps.contains(r#""$(PROJECT_TEMP_DIR)=/^derived""#));
+        assert!(maps.contains(r#""$(BUILT_PRODUCTS_DIR)=/^built""#));
+    }
 }
 
 #[test]

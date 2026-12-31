@@ -1,7 +1,7 @@
 //! Let the native build system decide which compilation jobs are reusable.
 //! Only the compiler's content store travels between builds. Writable package
 //! trees, build databases, modules and linked products stay private.
-use crate::swiftpm::{Input, run_native};
+use crate::swiftpm::{Graph, Input, run_native};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::Serialize;
@@ -121,7 +121,13 @@ impl Build {
         Ok(())
     }
 
-    pub fn run(&self, cache: &Path, packages: &Path, combined: bool) -> Result<BuildStats> {
+    pub fn run(
+        &self,
+        cache: &Path,
+        packages: &Path,
+        graph: &Graph,
+        combined: bool,
+    ) -> Result<BuildStats> {
         let start = Instant::now();
         let mut compiler_cache = None;
         let extra = self.input.extra();
@@ -155,6 +161,13 @@ impl Build {
                 let mut mappings = String::from(r#"$(inherited) "$(WORKSPACE_DIR)=/^workspace""#);
                 if private_alias(packages) {
                     mappings.push_str(r#" "/private$(PROJECT_DIR)=/^src""#);
+                }
+                // Xcode 26 maps the project root but omits the two output
+                // mappings that Xcode 27 supplies to the Swift driver.
+                if graph.toolchain_version.starts_with(b"Xcode 26.") {
+                    mappings.push_str(
+                        r#" "$(PROJECT_TEMP_DIR)=/^derived" "$(BUILT_PRODUCTS_DIR)=/^built""#,
+                    );
                 }
                 for language in ["SWIFT", "CLANG"] {
                     cmd.arg(format!("{language}_OTHER_PREFIX_MAPPINGS={mappings}"));

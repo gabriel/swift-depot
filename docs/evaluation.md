@@ -72,10 +72,13 @@ On Xcode 27.3, project prefix mapping preserved `Client/main.swift` as
 the file ID and produced `/^src/Sources/Client/main.swift` as the path.
 The control without mapping reported the new physical source location.
 
-Compiler hits vary between Xcodes. The [hosted CI run](https://github.com/gabriel/swift-depot/actions/runs/52900629451)
-reported only 4 of 14 hits after relocating the smaller fixture, even
-though the executable and revision checks passed. Run the following
-diagnostic on the target runner before estimating savings from reuse.
+Compiler hits vary between Xcodes. On the [Xcode 26.6 runner](https://github.com/gabriel/swift-depot/actions/runs/52901875431)
+the smaller fixture reused 14 of 14 jobs at fixed paths and 4 of 14
+after changing only DerivedData. The Swift driver had the source and
+workspace mappings but lacked the product and intermediate output
+mappings seen on Xcode 27.3. SwiftDepot now supplies those two mappings
+explicitly on Xcode 26 using the version already read for the graph.
+Run the diagnostic on your runner before estimating savings from reuse.
 
 ```sh
 python3 scripts/benchmark_compiled.py --runs 1 --pins 2 --files 3 --probe-paths

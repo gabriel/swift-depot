@@ -152,11 +152,21 @@ impl BuildGraph {
 pub(super) fn capture<T: serde::de::DeserializeOwned>(mut cmd: Command) -> Result<T> {
     swiftpm::configure_native(&mut cmd)?;
     let output = cmd.output()?;
-    ensure!(
-        output.status.success(),
-        "native package planning failed ({})",
-        output.status
-    );
+    if !output.status.success() {
+        // Keep planner failures actionable without allowing an unexpectedly
+        // large child-process diagnostic to flood CLI output or CI logs.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut tail = stderr.chars().rev().take(8193).collect::<Vec<_>>();
+        let truncated = tail.len() > 8192;
+        tail.truncate(8192);
+        let details = tail.into_iter().rev().collect::<String>();
+        anyhow::bail!(
+            "native package planning failed ({}){}\n{}",
+            output.status,
+            if truncated { " (stderr tail)" } else { "" },
+            details.trim()
+        );
+    }
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
@@ -460,6 +470,15 @@ fn edges(target: &Value) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_includes_bounded_native_stderr() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'planner detail' >&2; exit 7"]);
+        let error = capture::<Value>(command).unwrap_err().to_string();
+        assert!(error.contains("native package planning failed (exit status: 7)"));
+        assert!(error.contains("planner detail"));
+    }
 
     #[test]
     fn binary_target_api_is_enabled_only_in_the_generated_manifest() -> Result<()> {

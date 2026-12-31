@@ -19,3 +19,11 @@
 ## Delegated prompt for GPT-6 Luna
 
 > In GPT-6 Luna, monitor the new gabriel/swift-depot pull request on codex/precompiled-artifacts through all Apple Silicon CI checks, including the signed archive's precompiled library tests. If the change causes a failure, diagnose it and fix it on this branch, run focused tests, commit and push the fix and monitor the new head. Keep the checks meaningful. Coordinate with me before running any heavy local builds because the app benchmarks are running. Report the final head SHA, workflow link, toolchain and outcome. Do not merge, tag, publish, delegate further or modify any app checkout.
+
+## Follow-up prompt for GPT-6 Luna
+
+> Please keep local Xcode builds paused while the serial measurements finish. The same signed fixture has already passed twice locally on Xcode 27.3 (log in $WORK/logs/fixtureJ2). Inspect planner arguments for compatibility with CI's Xcode, and improve diagnostic stderr for planning and fixture failures as needed. Please report your diagnosis and intended edits before pushing so I can include prompt records. You can use remote CI for the Xcode 26-specific checks.
+
+## Follow-up prompt for GPT-6 Luna
+
+> Proceed with a bounded stderr diagnostic, a focused Rust test and push to CI. Note the fixture uses `build --precompiled package . --scheme First`, so BuildGraph::read uses `swift package ... --force-resolved-versions dump-pif`, not xcodebuild. CI's chosen Xcode is 26.6 (17F113) Swift 6.3.3. Please include docs/prompts/20261231142337_precompiled-artifacts.md in your commit, which I am updating now, then re-monitor and fix failures as needed. Keep native Xcode builds on the runner while the local study runs.

@@ -3,10 +3,11 @@
 [![Latest release](https://img.shields.io/github/v/release/gabriel/swift-depot)](https://github.com/gabriel/swift-depot/releases/latest)
 [![macOS tests and packaging](https://github.com/gabriel/swift-depot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gabriel/swift-depot/actions/workflows/ci.yml)
 
-SwiftDepot is a **shared dependency cache for Xcode and Swift Package Manager**
-on macOS. This Rust CLI reads package locks, restores the pinned Git
-revisions and any remote binary artifacts discovered by the native resolver,
-and prints a private package directory for your build.
+SwiftDepot **reuses locked Swift dependencies across worktrees** on macOS.
+The Rust CLI restores pinned Git revisions and verified binary artifacts into
+a private directory for Xcode or Swift Package Manager. The new
+[`build` command](#build-with-the-compiler-cache) can also share compiled
+Swift and Clang results between independent Xcode builds.
 
 If you switch between Git worktrees or run several CI jobs on the same Mac,
 each checkout can reuse downloads while keeping its own writable files.
@@ -14,13 +15,13 @@ A second worktree can restore **offline** after the first one fills the cache.
 Edits in one workspace stay there. If verification detects an edit, SwiftDepot
 stops and leaves the files in place.
 
-Use Xcode or SwiftPM to select versions, update the lockfile and compile your
-code. SwiftDepot handles the restore between those steps. It works best when
-you reuse dependencies across builds. [See the measurements](#performance)
+Xcode and SwiftPM still select versions, update lockfiles and compile your
+code. SwiftDepot works best when you reuse dependencies across builds.
+[See the measurements](#performance)
 before adding it to a one-off job.
 
-[Install](#install) · [Xcode](#xcode-project) · [Workspaces](#xcode-workspace) ·
-[SwiftPM](#standalone-swift-package) · [Local packages](#local-packages-and-frameworks) ·
+[Install](#install) · [Build](#build-with-the-compiler-cache) · [Xcode](#xcode-project) ·
+[Workspaces](#xcode-workspace) · [SwiftPM](#standalone-swift-package) · [Local packages](#local-packages-and-frameworks) ·
 [Prebuilts](#swiftpm-prebuilt-libraries) · [Incremental builds](#incremental-builds) ·
 [Profiling](#profile-a-restore) ·
 [Cache maintenance](#inspect-and-prune-the-cache)
@@ -79,6 +80,81 @@ to retire old receipts when you have finished migrating.
 Keep one cache per trusted user and a separate scratch directory per
 worktree. The CLI writes an absolute path to stdout and diagnostics to stderr.
 Check the exit status before passing the path to your build.
+
+### Build with the compiler cache
+
+**Available from source.** The v0.2.3 release and Project Kit v0.1.4's
+generated task support the restore commands below. To try `build` before
+the next release, run these commands in the SwiftDepot checkout.
+
+```sh
+mise install
+mise exec -- cargo build --locked --release
+export SWIFTDEPOT_BIN="$PWD/target/release/swiftdepot"
+```
+
+In your app's checkout, use the same shared cache and a worktree-specific
+scratch directory. Pass native options after `--`.
+
+```sh
+cache="$HOME/Library/Caches/swiftdepot"
+scratch="$PWD/.build/swiftdepot"
+"$SWIFTDEPOT_BIN" --cache "$cache" --scratch "$scratch" --json-stats \
+  build xcode MyApp.xcodeproj --scheme MyApp -- -configuration Debug
+```
+
+Use `xcode Suite.xcworkspace --scheme App` for a workspace. For iOS, add
+`-destination 'generic/platform=iOS Simulator'` after `--`. Xcode uses
+`$scratch/<graph_id>.DerivedData` by default. You can supply your own
+private `-derivedDataPath`. Keep it stable for in-place rebuilds.
+
+On a new graph, the locked native build also resolves packages. SwiftDepot
+checks the resulting workspace before publishing a receipt. On a hit,
+SwiftDepot verifies the private workspace or restores a fresh copy. Xcode
+can still print **Resolve Package Graph** as it loads the project. There is
+no separate `-resolvePackageDependencies` invocation in either path. If the
+shared receipt was removed but a private workspace survives, SwiftDepot
+validates a separate copy first to preserve your edits.
+
+Xcode decides which compile jobs can replay Swift modules, object files and
+Clang results from `$cache/CompilationCache.noindex`. SwiftDepot enables its
+compilation cache and maps source, workspace and output paths so moving
+the checkout can still produce cache hits.
+The build system still runs dependency analysis, scripts and linking as
+needed. Build databases, writable checkouts and app bundles stay private.
+
+Prefix mapping can change the value of Swift's `#filePath` to a virtual
+path such as `/^src/Sources/Client/main.swift`. Use `#fileID` for diagnostics.
+If your code uses source paths to open files, use `--no-compiler-cache` to
+leave the project's path settings intact.
+
+- Use `build --cache-remarks xcode …` to see compiler diagnostics. Cache hit
+  counts depend on the selected Xcode, build settings and cache contents.
+- Use `build --no-compiler-cache xcode …` to keep the project's own compiler
+  settings. To explicitly turn caching off for a comparison, also pass
+  `COMPILATION_CACHE_ENABLE_CACHING=NO` after `--`.
+- For an existing private workspace on trusted local storage, add
+  [`--incremental`](#incremental-builds) before `build` to reduce verification.
+- Use `--offline` before `build` to require cached restore inputs. This does
+  not block network access by native tools, plugins or build scripts.
+
+A standalone package uses `swift build` by default. Specify a package
+scheme to opt into Xcode's compiler cache when Xcode can open the package
+directly. Choose one of these from the package directory.
+
+```sh
+"$SWIFTDEPOT_BIN" --cache "$cache" --scratch "$scratch" \
+  build package . -- --product Client -c debug
+"$SWIFTDEPOT_BIN" --cache "$cache" --scratch "$scratch" \
+  build package . --scheme Client -- -configuration Debug
+```
+
+The two backends have separate graphs and product locations. The scheme
+form runs `xcodebuild` in the package directory, so relative native arguments
+are interpreted there. If it also contains a project or workspace, use the
+explicit `xcode` form or leave off `--scheme`. SwiftDepot reserves input,
+scratch and locked-resolution options. Diagnostics go to stderr. Stdout
+contains the package path or [one JSON report](#profile-a-restore).
 
 ### Xcode project
 
@@ -171,8 +247,9 @@ packages="$(swiftdepot --cache "$HOME/Library/Caches/swiftdepot" \
 swift build --scratch-path "$packages" --force-resolved-versions
 ```
 
-The first run records file metadata alongside the private workspace.
-Later runs still check workspace state, file paths and symlinks. When the
+The first run records file metadata while hashing each file. Later runs
+use the same worker pool to check directories within large packages.
+They still verify workspace state, file paths and symlinks. When the
 expected digest and metadata match, SwiftDepot skips reading file contents
 for that tree. A changed tree gets a full check. Fresh copies, downloads and
 project-supplied local frameworks always get full content checks.
@@ -233,6 +310,8 @@ Package.resolved + project or manifest + toolchain
     workspace-state.json             workspace-state.json
              |                                |
       build in worktree A              build in worktree B
+                \                         /
+            Xcode compilation cache (optional)
 ```
 
 1. **Identify the graph.** SwiftDepot hashes the lockfile bytes, project
@@ -244,18 +323,28 @@ Package.resolved + project or manifest + toolchain
    one commit deep. A source entry is keyed by URL and revision, so changing
    one dependency can reuse the others. Each private copy is verified.
 3. **Validate once per graph.** On a miss, SwiftDepot seeds SwiftPM workspace
-   state and runs locked `xcodebuild` or `swift package resolve`. The native
-   tool evaluates manifests and checks remote binary downloads. SwiftDepot
-   checks the pins, artifact records and prebuilt paths, hashes the files,
-   and saves a receipt with content digests and relative paths.
+   state and invokes the locked native resolver, either on its own or as
+   part of `build`. The native tool evaluates manifests and checks remote
+   binary downloads. SwiftDepot checks the pins, artifact records and
+   prebuilt paths, hashes the files, and saves a receipt with content digests and relative paths.
    Per-entry locks and atomic publication coordinate simultaneous restores.
 4. **Reuse verified contents.** A fresh worktree gets private copies, using
    copy-on-write clones on APFS where available. SwiftDepot checks the
    contents and rewrites artifact, prebuilt and local package paths.
-   An existing workspace is verified in place against its receipt. Both paths skip
-   native resolution when the required cache data is present.
+   An existing workspace is verified in place against its receipt. Both paths
+   skip a separate resolve when the required cache data is present.
+5. **Compile with the native toolchain.** With `build`, SwiftDepot holds the
+   private workspace lock through compilation and rechecks the graph inputs
+   and native dependency records. Xcode's compiler cache uses its own keys.
+   A dependency fingerprint alone cannot identify a compiled product.
 
 ## Performance
+
+In a [four-package Xcode benchmark](docs/evaluation.md#compiled-builds),
+fresh builds took a median **3.47 s with compiler reuse** and **4.06 s
+without it** after priming. A single-file edit took 1.80 s with caching and
+1.83 s without it. These are end-to-end builds. The older results measure
+dependency preparation separately.
 
 We compared a release build of [PR #8](https://github.com/gabriel/swift-depot/pull/8)
 with `swift package --force-resolved-versions resolve` on an M2 Pro Mac with
@@ -309,6 +398,14 @@ Use `--json-stats` in place of `--json` to add a `stats` object. It reports
 fetch a missing revision without running the resolver. Statistics stay
 out of the fingerprint.
 
+For `build`, elapsed time includes the build. `stats.build.native_build_ms`
+measures the native build command. When `stats.build.combined_resolution`
+is true, that command also validated the graph. `native_resolution` is true
+and `timings_us.native_resolution` is zero because there was no separate
+resolver to time. `stats.build.compiler_cache` is the requested Xcode store
+path when SwiftDepot enabled caching. Use Xcode's diagnostics for actual
+hits and misses.
+
 `stats.reused_tree_digests` counts private checkouts, the artifacts tree
 (even if empty) and the prebuilt tree,
 if present, whose contents were skipped on an incremental restore. A normal
@@ -337,6 +434,11 @@ cache="$HOME/Library/Caches/swiftdepot"
 swiftdepot --cache "$cache" cache inspect
 swiftdepot --cache "$cache" cache prune --dry-run
 ```
+
+When present, `cache inspect` lists the Xcode store separately as
+`compiler_cache_bytes`. Xcode manages this store. It is excluded from
+dependency byte totals and `cache prune`. To reset it manually, stop builds
+first and remove only `CompilationCache.noindex` inside this cache.
 
 Pruning **previews by default**. Without a selection it targets only orphaned
 objects, such as sources left by a failed resolution. To retire a graph,
@@ -373,8 +475,8 @@ can share storage, so physical space recovered may be smaller.
 - An offline miss means the required data is unavailable. Retry online
   with the same inputs and cache. If a digest differs, inspect the reported
   path and save any edits before moving it aside and retrying.
-- There is no automatic eviction. Keep scratch paths outside the cache's
-  `graphs`, `sources` and `artifacts` directories. Stop restores and builds
+- There is no automatic dependency eviction. Keep scratch paths outside
+  `graphs`, `sources`, `artifacts` and `CompilationCache.noindex`. Stop restores and builds
   before manually clearing disposable directories.
 
 ## Development

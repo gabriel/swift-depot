@@ -1,7 +1,7 @@
 //! Optional shortcuts for private trees only. Shared objects, fresh copies
 //! and project-owned frameworks always require a full content digest.
 use crate::{store, timing::Timings};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -42,8 +42,7 @@ impl<'a> Verification<'a> {
             return self.timing.digest(tree);
         };
         self.timing.verification.measure(|| {
-            let stamp = store::tree_stamp(tree)?;
-            let digest = store::digest(tree)?;
+            let (digest, stamp) = store::digest_with_stamp(tree)?;
             hints.checked.lock().unwrap().insert(token(&stamp, &digest));
             Ok(digest)
         })
@@ -56,12 +55,20 @@ impl<'a> Verification<'a> {
             return self.timing.verify(tree, expected);
         };
         self.timing.verification.measure(|| {
-            let stamp = store::tree_stamp(tree)
-                .with_context(|| format!("checking metadata in {}", tree.display()))?;
-            let token = token(&stamp, expected);
-            if !hints.previous.contains(&token) {
-                store::verify(tree, expected)?;
-            }
+            let token = if hints.previous.is_empty() {
+                let (actual, stamp) = store::digest_with_stamp(tree)
+                    .with_context(|| format!("verifying {}", tree.display()))?;
+                ensure!(actual == expected, "content changed in {}", tree.display());
+                token(&stamp, expected)
+            } else {
+                let stamp = store::tree_stamp(tree)
+                    .with_context(|| format!("checking metadata in {}", tree.display()))?;
+                let token = token(&stamp, expected);
+                if !hints.previous.contains(&token) {
+                    store::verify(tree, expected)?;
+                }
+                token
+            };
             hints.checked.lock().unwrap().insert(token);
             Ok(())
         })

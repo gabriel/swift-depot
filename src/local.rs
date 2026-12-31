@@ -5,9 +5,11 @@
 use crate::store::key;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[derive(PartialEq)]
 struct Package {
@@ -23,13 +25,18 @@ impl Package {
 }
 
 #[derive(Default, PartialEq)]
-pub struct Packages(Vec<Package>);
+pub struct Packages {
+    entries: Vec<Package>,
+    // Only retain declarations within this invocation. Rebind them against
+    // the current project directory each time we recheck graph inputs.
+    references: BTreeMap<String, Vec<PathBuf>>,
+}
 
 impl Packages {
     // Xcode can use a single local package's resolution without writing a
     // shared lockfile. Never guess which package owns a larger graph.
     pub fn sole_lockfile(&self) -> Option<PathBuf> {
-        let [package] = self.0.as_slice() else {
+        let [package] = self.entries.as_slice() else {
             return None;
         };
         Some(package.path.join("Package.resolved"))
@@ -57,10 +64,10 @@ impl Packages {
             .context("invalid local package name")?
             .to_owned();
         let identity = name.to_lowercase();
-        if let Some(existing) = self.0.iter().find(|p| p.identity == identity) {
+        if let Some(existing) = self.entries.iter().find(|p| p.identity == identity) {
             ensure!(existing.path == path, "ambiguous local package {identity}");
         } else {
-            self.0.push(Package {
+            self.entries.push(Package {
                 path,
                 name,
                 identity,
@@ -69,26 +76,54 @@ impl Packages {
         Ok(())
     }
 
+    pub fn for_recheck(&self) -> Self {
+        Self {
+            entries: vec![],
+            references: self.references.clone(),
+        }
+    }
+
     pub fn project(&mut self, file: &Path, bytes: &[u8]) -> Result<()> {
         let marker = b"XCLocalSwiftPackageReference";
         if !bytes.windows(marker.len()).any(|s| s == marker) {
             return Ok(());
         }
-        // Let the system plist parser handle quoting and comments in pbxproj.
-        let output = Command::new("/usr/bin/plutil")
-            .args(["-convert", "json", "-o", "-", "--"])
-            .arg(file)
-            .output()?;
+        let base = file
+            .parent()
+            .and_then(Path::parent)
+            .context("missing project parent")?;
+        let id = key(&[bytes]);
+        let paths = match self.references.get(&id) {
+            Some(paths) => paths.clone(),
+            None => {
+                let paths = Self::parse_references(file, bytes)?;
+                self.references.insert(id, paths.clone());
+                paths
+            }
+        };
+        for path in paths {
+            self.add(base, &path)?;
+        }
+        Ok(())
+    }
+
+    // Use the system plist parser on the exact bytes we hashed. Do not
+    // reopen a project that might have changed between read and parse.
+    fn parse_references(file: &Path, bytes: &[u8]) -> Result<Vec<PathBuf>> {
+        let mut child = Command::new("/usr/bin/plutil")
+            .args(["-convert", "json", "-o", "-", "--", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let written = child.stdin.take().unwrap().write_all(bytes);
+        let output = child.wait_with_output()?;
+        written?;
         ensure!(
             output.status.success(),
             "cannot read local references in {}",
             file.display()
         );
         let plist: Value = serde_json::from_slice(&output.stdout)?;
-        let base = file
-            .parent()
-            .and_then(Path::parent)
-            .context("missing project parent")?;
         let mut paths = Vec::new();
         for entry in plist["objects"]
             .as_object()
@@ -99,20 +134,18 @@ impl Packages {
                 paths.push(
                     entry["relativePath"]
                         .as_str()
-                        .context("missing local package path")?,
+                        .context("missing local package path")?
+                        .into(),
                 );
             }
         }
         paths.sort_unstable();
-        for path in paths {
-            self.add(base, Path::new(path))?;
-        }
-        Ok(())
+        Ok(paths)
     }
 
     pub fn inputs(&self, hashes: &mut Vec<String>) -> Result<()> {
         // Declaration paths and order are already in the project or CLI key.
-        for package in &self.0 {
+        for package in &self.entries {
             let file = package.path.join("Package.swift");
             let bytes = fs::read(&file)
                 .with_context(|| format!("reading local manifest {}", file.display()))?;
@@ -123,7 +156,9 @@ impl Packages {
     }
 
     fn package(&self, index: usize) -> Result<&Package> {
-        self.0.get(index).context("unknown local package index")
+        self.entries
+            .get(index)
+            .context("unknown local package index")
     }
 
     pub fn index(&self, owner: &Value) -> Result<usize> {
@@ -133,11 +168,11 @@ impl Packages {
         let kind = owner["kind"]
             .as_str()
             .context("missing local package kind")?;
-        let index = self.0.iter().position(|p| p.identity == id).with_context(|| format!(
+        let index = self.entries.iter().position(|p| p.identity == id).with_context(|| format!(
             "undeclared local package {id}, use --local-package PATH for a standalone package"
         ))?;
         ensure!(
-            matches!(kind, "root" | "fileSystem") && *owner == self.0[index].reference(kind),
+            matches!(kind, "root" | "fileSystem") && *owner == self.entries[index].reference(kind),
             "unexpected local package reference for {id}"
         );
         Ok(index)
@@ -162,7 +197,7 @@ impl Packages {
         {
             let canonical = format!("/private{path}");
             if self
-                .0
+                .entries
                 .iter()
                 .any(|p| p.path.as_os_str() == canonical.as_str())
             {
@@ -215,7 +250,7 @@ impl Packages {
                     .context("missing local artifact path")?,
             );
             record["path"] = json!(
-                path.strip_prefix(&self.0[index].path)
+                path.strip_prefix(&self.entries[index].path)
                     .context("local artifact outside package")?
             );
             self.framework(record)?;
@@ -242,11 +277,14 @@ impl Packages {
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn xcode_var_alias_requires_the_declared_location_and_matching_state() {
-    let packages = Packages(vec![Package {
-        path: "/private/var/folders/work/Core".into(),
-        name: "Core".into(),
-        identity: "core".into(),
-    }]);
+    let packages = Packages {
+        entries: vec![Package {
+            path: "/private/var/folders/work/Core".into(),
+            name: "Core".into(),
+            identity: "core".into(),
+        }],
+        ..Packages::default()
+    };
     let expected = packages.dependency(0).unwrap();
     let mut record = expected.clone();
     record["packageRef"]["location"] = json!("/var/folders/work/Core");

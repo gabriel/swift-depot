@@ -1,3 +1,4 @@
+mod build;
 mod cache;
 mod local;
 mod pins;
@@ -22,7 +23,7 @@ use swiftpm::{Graph, Input};
 use timing::Timings;
 use verification::Verification;
 
-/// Restore locked Swift dependencies. Prints the private package directory by default.
+/// Restore locked Swift dependencies and optionally build with the native toolchain.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
@@ -32,7 +33,7 @@ struct Args {
     /// Private directory for this worktree (required for restores).
     #[arg(long)]
     scratch: Option<PathBuf>,
-    /// Require a previously validated graph and never fetch or resolve.
+    /// Require a cached graph and skip restore downloads. Native builds may use the network.
     #[arg(long)]
     offline: bool,
     /// Reuse verified digests for unchanged file metadata in trusted private workspaces.
@@ -55,6 +56,8 @@ struct Args {
 enum Command {
     #[command(flatten)]
     Restore(Input),
+    /// Restore and build. Pass native build arguments after --.
+    Build(build::Build),
     /// Inspect the shared cache or safely prune unreferenced objects.
     Cache {
         #[command(subcommand)]
@@ -83,6 +86,8 @@ struct RestoreStats {
     native_resolution: bool,
     reused_workspace: bool,
     reused_tree_digests: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<build::BuildStats>,
 }
 
 #[derive(Default, Serialize)]
@@ -182,7 +187,7 @@ impl Receipt {
             })
     }
 
-    fn verify_workspace(&self, graph: &Graph, dir: &Path, checks: &Verification<'_>) -> Result<()> {
+    fn verify_records(&self, graph: &Graph, dir: &Path) -> Result<()> {
         ensure!(
             dir.symlink_metadata()?.is_dir() && dir.join("checkouts").symlink_metadata()?.is_dir(),
             "expected private package directories"
@@ -194,6 +199,11 @@ impl Receipt {
                 && state.prebuilts == self.prebuilt_records(),
             "artifact records, prebuilts or local dependencies changed"
         );
+        Ok(())
+    }
+
+    fn verify_workspace(&self, graph: &Graph, dir: &Path, checks: &Verification<'_>) -> Result<()> {
+        self.verify_records(graph, dir)?;
         let (sources, artifacts) = rayon::join(
             || self.verify_sources(graph, dir, checks),
             || {
@@ -250,6 +260,7 @@ impl Args {
     fn restore(
         &self,
         input: &Input,
+        build: Option<&build::Build>,
         graph: &Graph,
         stats: &mut RestoreStats,
     ) -> Result<RestoreReport> {
@@ -274,6 +285,9 @@ impl Args {
             );
         }
         let destination = scratch.join(&graph.id);
+        if let Some(build) = build {
+            build.check_scratch(&self.cache, &scratch)?;
+        }
         let _local = timing.lock(&destination.with_extension("lock"))?;
         let path = self
             .cache
@@ -323,6 +337,17 @@ impl Args {
             eprintln!("swiftdepot: verified existing workspace");
             Ok(())
         };
+        // Keep both the private workspace lock and the cache reader guard
+        // until the build is done. A native tool can rewrite workspace state.
+        let run_build = |receipt: &Receipt| -> Result<Option<build::BuildStats>> {
+            let Some(build) = build else {
+                return Ok(None);
+            };
+            graph.unchanged()?;
+            let stats = build.run(&self.cache, &destination, false)?;
+            receipt.verify_records(graph, &destination)?;
+            Ok(Some(stats))
+        };
         if existing && let Some(receipt) = &cached {
             // Hash project-owned local binaries alongside the private trees.
             let (verified, report) = rayon::join(
@@ -331,11 +356,23 @@ impl Args {
             );
             verified?;
             let report = report?;
+            stats.build = run_build(receipt)?;
             stats.reused_tree_digests = checks.finish();
             return Ok(report);
         }
 
-        let staging = tempfile::tempdir_in(&scratch)?;
+        // Compile a new graph at its final path. Native tools embed absolute
+        // locations. Never rename a built tree or take ownership of an
+        // existing directory. TempDir removes only our new tree on error.
+        let combined = build.filter(|_| writer.is_some() && !existing);
+        let staging = if combined.is_some() {
+            tempfile::Builder::new()
+                .prefix(&graph.id)
+                .rand_bytes(0)
+                .tempdir_in(&scratch)?
+        } else {
+            tempfile::tempdir_in(&scratch)?
+        };
         let dir = staging.path();
         let checkouts = dir.join("checkouts");
         let artifacts = dir.join("artifacts");
@@ -380,11 +417,17 @@ impl Args {
                 receipt
             }
             previous => {
-                eprintln!("swiftdepot: validating graph with the native resolver");
                 fs::create_dir(&artifacts)?;
                 graph.write_state(dir, dir, &[], &[], &[])?;
                 stats.native_resolution = true;
-                timing.native_resolution.measure(|| input.resolve(dir))?;
+                if let Some(build) = combined {
+                    eprintln!("swiftdepot: validating graph during native build");
+                    graph.unchanged()?;
+                    stats.build = Some(build.run(&self.cache, dir, true)?);
+                } else {
+                    eprintln!("swiftdepot: validating graph with the native resolver");
+                    timing.native_resolution.measure(|| input.resolve(dir))?;
+                }
                 graph.unchanged()?;
                 let state = graph.read_state(dir)?;
                 let resolved = Receipt {
@@ -416,7 +459,7 @@ impl Args {
         if existing {
             // A cache clear must not delete edits in a surviving worktree.
             verify_existing(&receipt)?;
-        } else {
+        } else if combined.is_none() {
             graph.write_state(
                 dir,
                 &destination,
@@ -431,8 +474,13 @@ impl Args {
             receipt.publish(&self.cache, dir, &path, timing)?;
             drop(writer);
         }
-        if !existing {
+        if combined.is_some() {
+            let _ = staging.keep();
+        } else if !existing {
             fs::rename(dir, &destination)?;
+        }
+        if combined.is_none() {
+            stats.build = run_build(&receipt)?;
         }
         stats.reused_tree_digests = checks.finish();
         Ok(report)
@@ -442,8 +490,18 @@ impl Args {
 fn main() -> Result<()> {
     let start = Instant::now();
     let args = Args::parse();
-    let input = match &args.command {
-        Command::Restore(input) => input,
+    let (input, build) = match &args.command {
+        Command::Restore(input) => {
+            ensure!(
+                input.extra().is_empty(),
+                "native arguments require the build subcommand"
+            );
+            (input, None)
+        }
+        Command::Build(build) => {
+            build.validate()?;
+            (&build.input, Some(build))
+        }
         Command::Cache { action } => {
             ensure!(
                 args.scratch.is_none() && !args.json_stats && !args.offline && !args.incremental,
@@ -462,7 +520,7 @@ fn main() -> Result<()> {
         .lock_wait
         .measure(|| cache::guard(&args.cache, false))?;
     let graph = input.graph(&args.cache, &stats.timings_us)?;
-    let mut report = args.restore(input, &graph, &mut stats)?;
+    let mut report = args.restore(input, build, &graph, &mut stats)?;
     graph.unchanged()?;
     let elapsed = start.elapsed();
     eprintln!(

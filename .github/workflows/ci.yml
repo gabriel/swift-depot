@@ -44,6 +44,7 @@ jobs:
           tar -xzf target/dist/*.tar.gz -C "$stage" swiftdepot
           python3 scripts/benchmark.py --binary "$stage/swiftdepot" --runs 1 --pins 2 --files 3 --worktrees 2 --jobs 2
           python3 scripts/benchmark_incremental.py --binary "$stage/swiftdepot" --runs 1 --pins 2 --files 3 --build
+          python3 scripts/benchmark_compiled.py --binary "$stage/swiftdepot" --runs 1 --pins 2 --files 3 --probe-paths
           while IFS= read -r xcode; do
             export DEVELOPER_DIR="$xcode"
             xcodebuild -version

@@ -3,8 +3,8 @@
 //! different version on every invocation, even if the file never changes.
 use crate::store;
 use anyhow::{Result, ensure};
+use roxmltree::{Document, ParsingOptions};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,17 +42,40 @@ fn selected_xcode() -> Option<Vec<u8>> {
     let developer = version("/usr/bin/xcode-select", "-p").ok()?;
     let directory = Path::new(std::str::from_utf8(&developer).ok()?.trim());
     let plist = directory.parent()?.join("version.plist");
-    let output = Command::new("/usr/bin/plutil")
-        .args(["-convert", "json", "-o", "-"])
-        .arg(plist)
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    xcode_version(&fs::read_to_string(plist).ok()?)
+}
+
+// The standard version.plist is a small XML dictionary. An unfamiliar
+// layout (including a binary plist) falls back to the native probe.
+fn xcode_version(xml: &str) -> Option<Vec<u8>> {
+    let doc = Document::parse_with_options(
+        xml,
+        ParsingOptions {
+            allow_dtd: true,
+            nodes_limit: 256,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    let plist = doc.root_element();
+    let dict = plist.first_element_child()?;
+    if !plist.has_tag_name("plist") || !dict.has_tag_name("dict") {
         return None;
     }
-    let info: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let release = info["CFBundleShortVersionString"].as_str()?;
-    let build = info["ProductBuildVersion"].as_str()?;
+    let string = |key: &str| {
+        let mut matches = dict
+            .children()
+            .filter(|n| n.has_tag_name("key") && n.text() == Some(key));
+        let value = matches.next()?.next_sibling_element()?;
+        if matches.next().is_some() || !value.has_tag_name("string") {
+            return None;
+        }
+        value
+            .text()
+            .filter(|v| !v.is_empty() && !v.contains(char::is_whitespace))
+    };
+    let release = string("CFBundleShortVersionString")?;
+    let build = string("ProductBuildVersion")?;
     Some(format!("Xcode {release}\nBuild version {build}\n").into_bytes())
 }
 
@@ -165,6 +188,33 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn xml_probe_requires_both_unique_version_strings() {
+        let xml = r#"<?xml version="1.0"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist><dict>
+    <key>ProductBuildVersion</key><string>27A12</string>
+    <key>CFBundleShortVersionString</key><string>27.1</string>
+</dict></plist>"#;
+        assert_eq!(
+            xcode_version(xml).unwrap(),
+            b"Xcode 27.1\nBuild version 27A12\n"
+        );
+        assert!(
+            xcode_version(&xml.replace("ProductBuildVersion", "CFBundleShortVersionString"))
+                .is_none()
+        );
+        assert!(xcode_version(&xml.replace("27A12", "")).is_none());
+        assert!(
+            xcode_version(
+                &xml.replace("<string>", "<integer>")
+                    .replace("</string>", "</integer>")
+            )
+            .is_none()
+        );
+        assert!(xcode_version("bplist00").is_none());
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

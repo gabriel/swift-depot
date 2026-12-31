@@ -8,6 +8,73 @@ and won both cold comparisons below.
 
 ## Performance
 
+### Cross-project reuse
+
+Run the [revision benchmark](../scripts/benchmark_revisions.py) from the
+repository root on Apple Silicon. It builds real executables against
+temporary Git repositories. No app sources, network remotes or global
+package settings are needed.
+
+```sh
+mise exec -- cargo build --locked --release
+python3 scripts/benchmark_revisions.py
+# Also require full reuse on a toolchain that supports relocated outputs
+python3 scripts/benchmark_revisions.py --require-hits
+```
+
+The first two clients have different names, lockfiles and graph IDs. The
+second adds an unrelated dependency. Both use a Swift library called Kit,
+a C target in the same repository and a separate Swift dependency called
+Leaf. Every build uses new private directories. Each backend starts with
+an empty compiler store. The last two builds use offline restores.
+
+On an M2 Pro running Xcode 27.3 and Swift 6.4.4, the following counts were
+reported for the **Kit repository alone**. Xcode counts the C compilation
+and two Swift jobs. The opt-in SwiftPM mode reports only the two Swift jobs.
+
+| Build | Xcode hits | SwiftPM hits | Expected behavior |
+| --- | ---: | ---: | --- |
+| First client | 0 / 3 | 0 / 2 | Compile Kit and Leaf. |
+| Second client | 3 / 3 | 2 / 2 | Replay both packages and compile the new dependency. |
+| New Kit commit with identical sources | 0 / 3 | 0 / 2 | Rebuild Kit and reuse Leaf. |
+| Fork of Kit at the original commit | 0 / 3 | 0 / 2 | Keep repositories separate even at the same Git revision. |
+| Original Kit with a changed Leaf API | 1 / 3 | 0 / 2 | Rebuild the Swift importer. The C input stays compatible. |
+| Change just the C header | 0 / 3 | 0 / 2 | Both executables change their output from 42 to 48. |
+| Add a Swift compilation condition | 1 / 3 | 0 / 2 | Select the alternate code path. |
+| Return to the second client's original settings | 3 / 3 | 2 / 2 | Reuse the earlier result and print the original values. |
+
+The script checks lock bytes, workspace revisions, the virtual source path
+or its physical fallback, and each executable's output. On macOS it also
+verifies SwiftPM debug symbols. Use `--backend xcode` or `--backend swiftpm`
+to isolate a backend. Reuse depends on the toolchain. See the
+[older Xcode measurements](#compiled-builds) before enabling strict hit
+checks on a runner.
+
+#### How the key works
+
+Each verified checkout already has a source ID derived from the exact HTTPS
+URL and 40-character Git commit. SwiftDepot maps its private path to
+`/^swiftdepot/<source_id>` for compilation. The ID is independent of the
+consuming app, manifest, complete lockfile and scratch path. Repository
+forks remain distinct even at the same commit. Both the long and short
+spellings of macOS temporary paths are mapped when they identify the same
+directory. Xcode's generic project mapping can also match a package, so
+SwiftDepot puts the revision mapping last for Swift and first for Clang.
+
+This gives the native compiler a stable input path. It still computes the
+final cache key using source contents, its own version, the target, options,
+generated inputs and imported modules. A whole-graph key would discard
+good work when an unrelated pin changes. A commit alone would miss changes
+to imported APIs. Linked apps and build databases stay private. Logs only
+feed diagnostics. They never authorize reuse.
+
+With `--json-stats build --cache-remarks`, compare `stats.build.dependencies`
+across the two reports. The `source_id` matches the corresponding source
+entry in `cache inspect --json`. A pin's `replay` counts attributable Swift
+or Clang remarks. Xcode batches source files and can also report SDK jobs
+separately. Per-pin totals can therefore differ from file counts or Xcode's
+overall total. An absent count gives no evidence of a hit or a miss.
+
 ### Compiled builds
 
 Run the [Xcode package benchmark](../scripts/benchmark_compiled.py) on
@@ -105,10 +172,18 @@ changing the Swift source. On Xcode 27.3 the fresh build went from 3 of
 6 hits to 6 of 6 with the intermediate directory mapped. The executable
 printed 42 before the edit and 43 after it.
 
-For ordinary `build package`, SwiftDepot keeps the native SwiftPM backend.
-Forcing compiler caching through `-Xswiftc` on the tested Swift 6.4.4 driver
-reproduced [SwiftPM issue #10562](https://github.com/swiftlang/swift-package-manager/issues/10562).
-Use the explicit Xcode scheme form for a compatible standalone package.
+Ordinary `build package` leaves the SwiftPM engine unchanged. Forcing cache
+flags through the default Swift Build engine on Swift 6.4.4 reproduced
+[SwiftPM issue #10562](https://github.com/swiftlang/swift-package-manager/issues/10562).
+For compatible standalone packages, prefer an Xcode scheme. As an explicit
+alternative, `build --swiftpm-compiler-cache package .` selects SwiftPM's
+deprecated `native` engine, enables explicit modules and maps the package
+working directory as well as the pins. Swift stores that working directory
+even for a job compiling a dependency. The compiler uses a separate store
+under `CompilationCache.noindex/swiftpm`. During that build a temporary
+[Swift driver tool override](https://github.com/swiftlang/swift-driver/blob/main/Sources/SwiftDriver/Toolchains/Toolchain.swift)
+passes the store to `dsymutil -cas` so debug symbols can resolve cached
+module references. No global configuration changes.
 
 ### Incremental builds in v0.2.2
 

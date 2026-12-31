@@ -45,6 +45,13 @@ jobs:
           python3 scripts/benchmark.py --binary "$stage/swiftdepot" --runs 1 --pins 2 --files 3 --worktrees 2 --jobs 2
           python3 scripts/benchmark_incremental.py --binary "$stage/swiftdepot" --runs 1 --pins 2 --files 3 --build
           python3 scripts/benchmark_compiled.py --binary "$stage/swiftdepot" --runs 1 --pins 2 --files 3 --probe-paths
+          # Xcode 26 can miss after moving DerivedData. Always verify products
+          # and revision isolation, and require full replay on newer runners.
+          revision_checks=()
+          if [[ "$(xcodebuild -version | awk -F '[ .]' 'NR == 1 {print $2}')" -ge 27 ]]; then
+            revision_checks+=(--require-hits)
+          fi
+          python3 scripts/benchmark_revisions.py --binary "$stage/swiftdepot" "${revision_checks[@]}"
           while IFS= read -r xcode; do
             export DEVELOPER_DIR="$xcode"
             xcodebuild -version

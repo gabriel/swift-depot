@@ -85,6 +85,20 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Pin>> {
 }
 
 impl Pin {
+    pub fn revision(&self) -> &str {
+        &self.state.revision
+    }
+
+    // The checkout and the compiler's virtual source directory have the
+    // same identity. A short package name or version alone is ambiguous.
+    pub fn source_id(&self) -> String {
+        key(&[
+            b"source-v2",
+            self.location.as_bytes(),
+            self.revision().as_bytes(),
+        ])
+    }
+
     pub fn version(&self) -> Option<&str> {
         self.state.version.as_deref()
     }
@@ -180,8 +194,8 @@ impl Pin {
         checks: &Verification<'_>,
     ) -> Result<Installed> {
         let timing = checks.timing;
-        let revision = self.state.revision.as_str();
-        let id = key(&[b"source-v2", self.location.as_bytes(), revision.as_bytes()]);
+        let revision = self.revision();
+        let id = self.source_id();
         let entry = sources.join(&id);
         let mut fetched = false;
         if !entry.try_exists()? {
@@ -232,6 +246,24 @@ mod tests {
         let dependency = pins[0].dependency();
         assert_eq!(dependency["subpath"], "Foo");
         assert_eq!(dependency["state"]["checkoutState"], pin()["state"]);
+    }
+
+    #[test]
+    fn source_identity_uses_the_repository_and_exact_revision() {
+        let id = |pin| {
+            let lock = json!({"version":3, "pins":[pin]});
+            parse(lock.to_string().as_bytes()).unwrap()[0].source_id()
+        };
+        let original = id(pin());
+        let mut same = pin();
+        same["state"] = json!({"revision":"a".repeat(40), "version":"1.0.0"});
+        assert_eq!(original, id(same));
+        let mut changed = pin();
+        changed["state"]["revision"] = json!(format!("{}b", "a".repeat(39)));
+        assert_ne!(original, id(changed));
+        let mut fork = pin();
+        fork["location"] = json!("https://example.invalid/another/Foo.git");
+        assert_ne!(original, id(fork));
     }
 
     #[test]

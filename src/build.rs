@@ -1,12 +1,15 @@
 //! Let the native build system decide which compilation jobs are reusable.
 //! Only the compiler's content store travels between builds. Writable package
 //! trees, build databases, modules and linked products stay private.
+mod compiler;
+mod remarks;
+
+use crate::pins::Pin;
 use crate::swiftpm::{Input, run_native};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::Serialize;
 use std::ffi::OsStr;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -16,9 +19,12 @@ pub struct Build {
     /// Leave Xcode's compilation settings alone.
     #[arg(long)]
     no_compiler_cache: bool,
-    /// Ask Xcode to explain compiler cache hits and misses.
+    /// Ask the native compiler to explain cache hits and misses.
     #[arg(long, conflicts_with = "no_compiler_cache")]
     cache_remarks: bool,
+    /// Use SwiftPM's native build engine with Swift compiler caching (package without --scheme).
+    #[arg(long, conflicts_with = "no_compiler_cache")]
+    swiftpm_compiler_cache: bool,
     #[command(subcommand)]
     pub input: Input,
 }
@@ -29,35 +35,32 @@ pub struct BuildStats {
     pub combined_resolution: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     compiler_cache: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dependencies: Vec<remarks::Dependency>,
 }
 
 fn option(arg: &OsStr) -> &[u8] {
-    arg.as_encoded_bytes().split(|&b| b == b'=').next().unwrap()
-}
-
-// Xcode standardizes project and output directories to /var or /tmp,
-// while Clang and Swift can also see the real /private spelling.
-fn private_alias(path: &Path) -> bool {
-    if !path.starts_with("/private/var") && !path.starts_with("/private/tmp") {
-        return false;
-    }
-    let short = Path::new("/").join(path.strip_prefix("/private").unwrap());
-    short
-        .canonicalize()
-        .is_ok_and(|canonical| canonical == path)
+    let bytes = arg.as_encoded_bytes();
+    // SwiftPM accepts both "-Xswiftc -flag" and "-Xswiftc=-flag".
+    let flag = bytes.strip_prefix(b"-Xswiftc=").unwrap_or(bytes);
+    flag.split(|&b| b == b'=').next().unwrap()
 }
 
 impl Build {
+    fn compiler_cache(&self, cache: &Path) -> Result<Option<PathBuf>> {
+        if (self.input.is_xcode() && !self.no_compiler_cache) || self.swiftpm_compiler_cache {
+            return Ok(Some(compiler::directory(
+                cache,
+                self.swiftpm_compiler_cache,
+            )?));
+        }
+        Ok(None)
+    }
+
     pub fn check_scratch(&self, cache: &Path, scratch: &Path) -> Result<()> {
-        if self.input.is_xcode() && !self.no_compiler_cache {
-            let path = cache.join("CompilationCache.noindex");
-            fs::create_dir_all(&path)?;
+        if self.compiler_cache(cache)?.is_some() {
             ensure!(
-                path.symlink_metadata()?.is_dir(),
-                "expected a private compiler cache directory"
-            );
-            ensure!(
-                !scratch.starts_with(path.canonicalize()?),
+                !scratch.starts_with(cache.join("CompilationCache.noindex").canonicalize()?),
                 "scratch cannot be inside the compiler cache"
             );
         }
@@ -67,8 +70,12 @@ impl Build {
     pub fn validate(&self) -> Result<()> {
         let xcode = self.input.is_xcode();
         ensure!(
-            xcode || !self.cache_remarks,
-            "--cache-remarks requires an Xcode project, workspace or package scheme"
+            !xcode || !self.swiftpm_compiler_cache,
+            "--swiftpm-compiler-cache requires a package without --scheme"
+        );
+        ensure!(
+            xcode || self.swiftpm_compiler_cache || !self.cache_remarks,
+            "--cache-remarks requires an Xcode project, workspace, package scheme or --swiftpm-compiler-cache"
         );
         for arg in self.input.extra() {
             let key = option(arg);
@@ -114,16 +121,40 @@ impl Build {
                         | b"--disable-automatic-resolution"
                         | b"--only-use-versions-from-resolved-file"
                         | b"--force-resolved-versions"
-                )
+                ) || (self.swiftpm_compiler_cache
+                    && matches!(
+                        key,
+                        b"--build-system"
+                            | b"--use-integrated-swift-driver"
+                            | b"-cas-path"
+                            | b"-cas-plugin-option"
+                            | b"-cas-plugin-path"
+                            | b"-cache-compile-job"
+                            | b"-no-cache-compile-job"
+                            | b"-cache-disable-replay"
+                            | b"-scanner-prefix-map"
+                            | b"-scanner-prefix-map-paths"
+                            | b"-scanner-prefix-map-sdk"
+                            | b"-scanner-prefix-map-toolchain"
+                            | b"-explicit-module-build"
+                    ))
             };
             ensure!(!reserved, "SwiftDepot manages {}", arg.to_string_lossy());
         }
         Ok(())
     }
 
-    pub fn run(&self, cache: &Path, packages: &Path, combined: bool) -> Result<BuildStats> {
+    pub fn run(
+        &self,
+        cache: &Path,
+        packages: &Path,
+        pins: &[Pin],
+        combined: bool,
+    ) -> Result<BuildStats> {
         let start = Instant::now();
-        let mut compiler_cache = None;
+        let compiler_cache = self.compiler_cache(cache)?;
+        // Retain the temporary driver helper until the build process exits.
+        let _dsymutil;
         let extra = self.input.extra();
         let mut cmd = if let Some(mut cmd) = self.input.xcode_command(packages)? {
             cmd.arg("-disableAutomaticPackageResolution");
@@ -131,45 +162,8 @@ impl Build {
                 cmd.arg("-derivedDataPath")
                     .arg(packages.with_extension("DerivedData"));
             }
-            if !self.no_compiler_cache {
-                let path = cache.join("CompilationCache.noindex");
-                ensure!(
-                    path.symlink_metadata()?.is_dir(),
-                    "expected a private compiler cache directory"
-                );
-                let path = path.canonicalize()?;
-                let mut setting = std::ffi::OsString::from("COMPILATION_CACHE_CAS_PATH=");
-                setting.push(&path);
-                // Prefix mapping lets the compiler replay Swift modules and
-                // objects even when the project and DerivedData paths change.
-                cmd.arg(setting).args([
-                    "COMPILATION_CACHE_ENABLE_CACHING=YES",
-                    "CLANG_ENABLE_PREFIX_MAPPING=YES",
-                    "SWIFT_ENABLE_PREFIX_MAPPING=YES",
-                    "CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES",
-                    "SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES",
-                ]);
-                // Package targets use the app's workspace as their compiler
-                // working directory. It moves independently of PROJECT_DIR,
-                // which belongs to each dependency's private checkout.
-                // Xcode also generates Clang module maps outside the target's
-                // PROJECT_TEMP_DIR. An unmapped path there can invalidate the
-                // precompiled module and every Swift job that imports it.
-                let mut mappings = String::from(
-                    r#"$(inherited) "$(WORKSPACE_DIR)=/^workspace" "$(PROJECT_TEMP_ROOT)=/^obj""#,
-                );
-                if private_alias(packages) {
-                    mappings.push_str(
-                        r#" "/private$(PROJECT_DIR)=/^src" "/private$(PROJECT_TEMP_ROOT)=/^obj""#,
-                    );
-                }
-                for language in ["SWIFT", "CLANG"] {
-                    cmd.arg(format!("{language}_OTHER_PREFIX_MAPPINGS={mappings}"));
-                }
-                if self.cache_remarks {
-                    cmd.arg("COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES");
-                }
-                compiler_cache = Some(path);
+            if let Some(path) = &compiler_cache {
+                compiler::xcode(&mut cmd, path, packages, pins, self.cache_remarks)?;
             }
             cmd.args(extra).arg("build");
             cmd
@@ -182,15 +176,38 @@ impl Build {
                 .arg(directory)
                 .arg("--scratch-path")
                 .arg(packages)
-                .arg("--force-resolved-versions")
-                .args(extra);
+                .arg("--force-resolved-versions");
+            if let Some(path) = &compiler_cache {
+                _dsymutil = compiler::swiftpm(
+                    &mut cmd,
+                    path,
+                    packages,
+                    pins,
+                    directory,
+                    self.cache_remarks,
+                )?;
+            }
+            cmd.args(extra);
             cmd
         };
-        run_native(&mut cmd).context("native build failed")?;
+        let mut dependencies = if compiler_cache.is_some() {
+            pins.iter()
+                .map(remarks::Dependency::from)
+                .collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
+        if self.cache_remarks && !dependencies.is_empty() {
+            remarks::observe(cmd, packages, &mut dependencies)
+        } else {
+            run_native(&mut cmd)
+        }
+        .context("native build failed")?;
         Ok(BuildStats {
             native_build_ms: start.elapsed().as_millis(),
             combined_resolution: combined,
             compiler_cache,
+            dependencies,
         })
     }
 }

@@ -3,11 +3,11 @@
 [![Latest release](https://img.shields.io/github/v/release/gabriel/swift-depot)](https://github.com/gabriel/swift-depot/releases/latest)
 [![macOS tests and packaging](https://github.com/gabriel/swift-depot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gabriel/swift-depot/actions/workflows/ci.yml)
 
-SwiftDepot **reuses locked Swift dependencies across worktrees** on macOS.
+SwiftDepot **reuses locked Swift dependencies across projects and worktrees** on macOS.
 The Rust CLI restores pinned Git revisions and verified binary artifacts into
 a private directory for Xcode or Swift Package Manager. The new
-[`build` command](#build-with-the-compiler-cache) can also share compiled
-Swift and Clang results between independent Xcode builds.
+[`build` command](#build-with-the-compiler-cache) can share compiled
+dependencies by Git commit, even when two apps have different lockfiles.
 
 If you switch between Git worktrees or run several CI jobs on the same Mac,
 each checkout can reuse downloads while keeping its own writable files.
@@ -20,7 +20,7 @@ code. SwiftDepot works best when you reuse dependencies across builds.
 [See the measurements](#performance)
 before adding it to a one-off job.
 
-[Install](#install) · [Build](#build-with-the-compiler-cache) · [Xcode](#xcode-project) ·
+[Install](#install) · [Build](#build-with-the-compiler-cache) · [Cross-project reuse](#share-compiled-dependencies-by-commit) · [Xcode](#xcode-project) ·
 [Workspaces](#xcode-workspace) · [SwiftPM](#standalone-swift-package) · [Local packages](#local-packages-and-frameworks) ·
 [Prebuilts](#swiftpm-prebuilt-libraries) · [Incremental builds](#incremental-builds) ·
 [Profiling](#profile-a-restore) ·
@@ -155,6 +155,55 @@ are interpreted there. If it also contains a project or workspace, use the
 explicit `xcode` form or leave off `--scheme`. SwiftDepot reserves input,
 scratch and locked-resolution options. Diagnostics go to stderr. Stdout
 contains the package path or [one JSON report](#profile-a-restore).
+
+### Share compiled dependencies by commit
+
+SwiftDepot enables revision reuse by default for `build xcode`. Point both
+projects at the same `--cache` and give each one a private `--scratch`.
+For example, run these commands from a directory containing two apps.
+
+```sh
+cache="$HOME/Library/Caches/swiftdepot"
+for app in Reader Editor; do
+  "$SWIFTDEPOT_BIN" --cache "$cache" --scratch "$PWD/$app/.build/swiftdepot" \
+    --json-stats build --cache-remarks xcode "$app/$app.xcodeproj" \
+    --scheme "$app" -- -configuration Debug
+done
+```
+
+If both apps pin the same repository URL and full Git revision, the compiler
+sees the same virtual source directory, `/^swiftdepot/<source_id>`. The
+second build can replay the first one's modules and object files. Adding a
+dependency to Editor leaves Reader's pins reusable. A new commit gets a new
+source ID even when the source files are byte-for-byte identical.
+
+The compiler checks compatibility for each job. A different SDK, target
+architecture, deployment target, Swift version, coverage setting or imported
+module can require recompilation at the **same commit**. Keep compatible
+settings aligned when appropriate. Each app still loads its graph, builds its
+own sources and links its product. Cache eviction and simultaneous cold builds
+can also cause work to repeat. The first restore of each new graph requires
+native validation, even if every Git pin is already cached.
+
+For a standalone SwiftPM build without an Xcode scheme, opt in explicitly.
+
+```sh
+"$SWIFTDEPOT_BIN" --cache "$cache" --scratch "$PWD/.build/swiftdepot" \
+  --json-stats build --swiftpm-compiler-cache --cache-remarks \
+  package . -- --product Client
+```
+
+This mode caches Swift jobs with SwiftPM's `--build-system native`. Swift
+6.4 marks that engine deprecated. Use the Xcode scheme form for Swift and
+Clang caching when possible. Ordinary `build package` keeps SwiftPM's default
+engine. The two compiler stores are separate. In either cached mode Swift's
+`#filePath` can contain a virtual path. For physical source paths, omit the
+SwiftPM opt-in or use `build --no-compiler-cache` with Xcode.
+
+With `--cache-remarks`, look for lines such as
+`swiftdepot: revision-kit @ 0abc12345678 reused 3 of 3 reported compiler jobs`.
+The [cross-project test](docs/evaluation.md#cross-project-reuse) shows how
+to distinguish a compiler hit from a source download avoided.
 
 ### Xcode project
 
@@ -335,8 +384,8 @@ Package.resolved + project or manifest + toolchain
    skip a separate resolve when the required cache data is present.
 5. **Compile with the native toolchain.** With `build`, SwiftDepot holds the
    private workspace lock through compilation and rechecks the graph inputs
-   and native dependency records. Xcode's compiler cache uses its own keys.
-   A dependency fingerprint alone cannot identify a compiled product.
+   and native dependency records. A stable per-pin input path lets the
+   compiler reuse jobs independently of the consuming graph fingerprint.
 
 ## Performance
 
@@ -402,9 +451,14 @@ For `build`, elapsed time includes the build. `stats.build.native_build_ms`
 measures the native build command. When `stats.build.combined_resolution`
 is true, that command also validated the graph. `native_resolution` is true
 and `timings_us.native_resolution` is zero because there was no separate
-resolver to time. `stats.build.compiler_cache` is the requested Xcode store
-path when SwiftDepot enabled caching. Use Xcode's diagnostics for actual
-hits and misses.
+resolver to time. `stats.build.compiler_cache` is the requested compiler store
+path when SwiftDepot enabled caching. For a cached build with Git pins,
+`stats.build.dependencies` lists each pin's `identity`, `revision` and
+`source_id`. With `--cache-remarks`, a pin can also include `replay.hits`
+and `replay.misses`. These count only compiler remarks attributable to that
+pin. Missing `replay` means no attributable remarks were observed. An
+up-to-date target, a binary package or an unfamiliar log format can all
+produce this result. Neither the counters nor log text affect cache decisions.
 
 `stats.reused_tree_digests` counts private checkouts, the artifacts tree
 (even if empty) and the prebuilt tree,
@@ -435,9 +489,9 @@ swiftdepot --cache "$cache" cache inspect
 swiftdepot --cache "$cache" cache prune --dry-run
 ```
 
-When present, `cache inspect` lists the Xcode store separately as
-`compiler_cache_bytes`. Xcode manages this store. It is excluded from
-dependency byte totals and `cache prune`. To reset it manually, stop builds
+When present, `cache inspect` lists the compiler stores together as
+`compiler_cache_bytes`. The native tools manage these stores. They are excluded from
+dependency byte totals and `cache prune`. To reset them manually, stop builds
 first and remove only `CompilationCache.noindex` inside this cache.
 
 Pruning **previews by default**. Without a selection it targets only orphaned
@@ -489,6 +543,7 @@ mise exec -- cargo fmt --all --check
 mise exec -- cargo clippy --locked --all-targets -- -D warnings
 mise exec -- cargo test --locked
 mise exec -- scripts/package.sh
+python3 scripts/benchmark_revisions.py
 ```
 
 Run `python3 tests/xcframework.py target/release/swiftdepot` on Apple Silicon

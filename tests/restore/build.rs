@@ -40,6 +40,16 @@ fn combines_cold_resolution_and_build_without_sharing_private_outputs() {
         assert_eq!(stats["build"]["combined_resolution"], i == 0);
         assert_eq!(stats["timings_us"]["native_resolution"], 0);
         assert_eq!(stats["build"]["compiler_cache"], json!(cache));
+        let dep = &stats["build"]["dependencies"][0];
+        assert_eq!(dep["identity"], "kit");
+        assert_eq!(dep["revision"], f.revision);
+        let id = dep["source_id"].as_str().unwrap();
+        assert!(f.root.path().join("cache/sources").join(id).is_dir());
+        assert_eq!(
+            dep["source_id"],
+            first["stats"]["build"]["dependencies"][0]["source_id"]
+        );
+        assert!(dep.get("replay").is_none());
         assert!(stats["build"]["native_build_ms"].is_number());
         assert_eq!(result["fingerprint"], first["fingerprint"]);
         let path = |arg| PathBuf::from(&args[args.iter().position(|a| a == arg).unwrap() + 1]);
@@ -54,11 +64,30 @@ fn combines_cold_resolution_and_build_without_sharing_private_outputs() {
         for language in ["SWIFT", "CLANG"] {
             let key = format!("{language}_OTHER_PREFIX_MAPPINGS=");
             let mappings = args.iter().find_map(|arg| arg.strip_prefix(&key)).unwrap();
-            assert!(mappings.starts_with(r#"$(inherited) "$(WORKSPACE_DIR)=/^workspace""#));
+            assert!(mappings.contains(r#"$(inherited) "$(WORKSPACE_DIR)=/^workspace""#));
             assert!(mappings.contains(r#""$(PROJECT_TEMP_ROOT)=/^obj""#));
+            assert!(mappings.contains(&format!(
+                r#""{}/checkouts/Kit=/^swiftdepot/{id}""#,
+                packages.display()
+            )));
+            if language == "CLANG" {
+                assert!(args.contains(&"CLANG_ENABLE_PROJECT_PREFIX_MAPPING=NO".into()));
+                assert!(
+                    mappings.find("/^swiftdepot/").unwrap()
+                        < mappings.find("$(PROJECT_DIR)").unwrap()
+                );
+                assert!(mappings.contains("$(BUILT_PRODUCTS_DIR)=/^built"));
+            }
             let aliased =
                 packages.starts_with("/private/var") || packages.starts_with("/private/tmp");
             assert_eq!(mappings.contains("/private$(PROJECT_DIR)=/^src"), aliased);
+            if aliased {
+                let short = packages.strip_prefix("/private").unwrap();
+                assert!(mappings.contains(&format!(
+                    r#""/{}/checkouts/Kit=/^swiftdepot/{id}""#,
+                    short.display()
+                )));
+            }
             assert_eq!(
                 mappings.contains("/private$(PROJECT_TEMP_ROOT)=/^obj"),
                 aliased
@@ -99,6 +128,7 @@ fn accepts_explicit_derived_data_and_preserves_native_arguments() {
     let output = checked(cmd.arg("--").args(extra).output().unwrap());
     let value: Value = serde_json::from_str(&output).unwrap();
     assert!(value["stats"]["build"].get("compiler_cache").is_none());
+    assert!(value["stats"]["build"].get("dependencies").is_none());
     assert!(
         !f.root
             .path()
@@ -121,6 +151,62 @@ fn accepts_explicit_derived_data_and_preserves_native_arguments() {
 }
 
 #[test]
+fn filters_unsafe_mappings_and_conflicting_compiler_options() {
+    let f = Fixture::new();
+    for path in ["bad=prefix", "bad\"quote", "$(PROJECT_DIR)", "line\nbreak"] {
+        fail(&mut f.build(path, &[]), "unsupported character");
+    }
+    assert!(!f.root.path().join("builds").exists());
+    fail(
+        &mut f.build("work", &["--swiftpm-compiler-cache"]),
+        "without --scheme",
+    );
+    for flag in [
+        "--build-system=native",
+        "-cas-path",
+        "-Xswiftc=-cas-path",
+        "-Xswiftc=-cas-plugin-option",
+        "-scanner-prefix-map",
+        "-Xswiftc=-scanner-prefix-map=/old=/new",
+        "-Xswiftc=-scanner-prefix-map-sdk",
+        "-no-cache-compile-job",
+    ] {
+        fail(
+            f.swiftdepot("work").args([
+                "build",
+                "--swiftpm-compiler-cache",
+                "package",
+                ".",
+                "--",
+                flag,
+            ]),
+            "SwiftDepot manages",
+        );
+    }
+    let packages = f.root.path().join("Client");
+    fs::create_dir(&packages).unwrap();
+    fs::write(
+        packages.join("Package.swift"),
+        "// swift-tools-version: 6.3",
+    )
+    .unwrap();
+    let spm = |scratch: &str| {
+        let mut cmd = f.swiftdepot(scratch);
+        cmd.args(["build", "--swiftpm-compiler-cache", "package", "Client"]);
+        cmd
+    };
+    fail(
+        &mut spm("cache/CompilationCache.noindex/inside"),
+        "inside the compiler cache",
+    );
+    let path = f.root.path().join("cache/CompilationCache.noindex/swiftpm");
+    fs::remove_dir(&path).unwrap();
+    symlink(&packages, &path).unwrap();
+    fail(&mut spm("work"), "private compiler cache directory");
+    assert_eq!(fs::read_dir(packages).unwrap().count(), 1);
+}
+
+#[test]
 fn failed_builds_and_changes_to_native_records_do_not_publish() {
     let f = Fixture::new();
     let root = f.root.path();
@@ -129,7 +215,11 @@ fn failed_builds_and_changes_to_native_records_do_not_publish() {
         ("revision", "locked Git pins"),
         ("checksum", "verified remote SwiftPM artifact"),
     ] {
-        fail(f.build("a", &[]).env("FIXTURE_FAILURE", failure), message);
+        fail(
+            f.build("a", &["--cache-remarks"])
+                .env("FIXTURE_FAILURE", failure),
+            message,
+        );
         fail(&mut f.xcode("b", true), "offline");
         assert!(
             fs::read_dir(root.join("a")).unwrap().all(|p| p

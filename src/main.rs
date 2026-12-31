@@ -344,7 +344,7 @@ impl Args {
                 return Ok(None);
             };
             graph.unchanged()?;
-            let stats = build.run(&self.cache, &destination, false)?;
+            let stats = build.run(&self.cache, &destination, &graph.pins, false)?;
             receipt.verify_records(graph, &destination)?;
             Ok(Some(stats))
         };
@@ -423,7 +423,7 @@ impl Args {
                 if let Some(build) = combined {
                     eprintln!("swiftdepot: validating graph during native build");
                     graph.unchanged()?;
-                    stats.build = Some(build.run(&self.cache, dir, true)?);
+                    stats.build = Some(build.run(&self.cache, dir, &graph.pins, true)?);
                 } else {
                     eprintln!("swiftdepot: validating graph with the native resolver");
                     timing.native_resolution.measure(|| input.resolve(dir))?;

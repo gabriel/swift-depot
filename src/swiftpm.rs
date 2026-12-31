@@ -164,7 +164,7 @@ fn additional_inputs(
 // Native manifest evaluation can run Git in the project's own checkout,
 // too. A newly spawned fsmonitor daemon can inherit SwiftPM's pipes and
 // keep resolution waiting. Append the override to preserve caller settings.
-pub fn run_native(command: &mut Command) -> Result<()> {
+pub fn configure_native(command: &mut Command) -> Result<()> {
     let count = env::var("GIT_CONFIG_COUNT").unwrap_or_default();
     let index = if count.is_empty() {
         0
@@ -181,6 +181,11 @@ pub fn run_native(command: &mut Command) -> Result<()> {
         )
         .env(format!("GIT_CONFIG_KEY_{index}"), "core.fsmonitor")
         .env(format!("GIT_CONFIG_VALUE_{index}"), "false");
+    Ok(())
+}
+
+pub fn run_native(command: &mut Command) -> Result<()> {
+    configure_native(command)?;
     run(command)
 }
 

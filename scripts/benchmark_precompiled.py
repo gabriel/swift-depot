@@ -3,6 +3,7 @@
 
 import argparse
 import concurrent.futures
+import fcntl
 import json
 import shutil
 import subprocess
@@ -11,19 +12,36 @@ import tempfile
 import time
 from pathlib import Path
 
-from benchmark import environment
+from benchmark import MANIFEST, ORIGIN, environment, run
 from benchmark_revisions import consumer, libraries
 
 
-def simultaneous(root, cache, backend, build, first, second, environment):
-    """Two real CLI processes contend for a key whose owner exits without publishing."""
+def extra_consumer(root, env):
+    """A third, unrelated graph that needs only the independent product."""
+    reader = root / "Reader"
+    src = reader / "Sources" / "Reader"
+    src.mkdir(parents=True)
+    (reader / "Package.swift").write_text(MANIFEST + f"""
+let package = Package(name: "Reader", dependencies: [
+    .package(url: "{ORIGIN}Extra.git", exact: "1.0.0")
+], targets: [.executableTarget(name: "Reader", dependencies: ["Extra"])])
+""")
+    (src / "main.swift").write_text("import Extra\nprint(try message())\n")
+    run(["swift", "package", "resolve"], reader, env)
+    return reader
+
+
+def simultaneous(root, cache, backend, build, first, second, reader, environment):
+    """While Leaf is held, only the independent product Extra can be published."""
     store = cache / "precompiled" / environment
     # This fixture owns the store. Keep both consumer plans but remove the
     # libraries so the two clients really start with the same cold keys.
-    records = sorted(store.glob("*/*/record.json"))
-    shared = [r.parent for r in records if json.loads(r.read_text())["recipe"]["module"] != "Extra"]
-    for path in records:
-        shutil.rmtree(path.parent)
+    entries = {json.loads(r.read_bytes())["recipe"]["module"]: r.parent
+               for r in store.glob("*/*/record.json")}
+    if set(entries) != {"Kit", "Leaf", "Extra"}:
+        raise SystemExit("Incomplete cold-start fixture")
+    for path in entries.values():
+        shutil.rmtree(path)
     logs = [root / f"{backend} race {i}.log" for i in range(2)]
     # Leave a real OS lock behind until both clients report contention. The
     # operating system releases it at process exit, even without an unlock.
@@ -34,22 +52,41 @@ print("locked", flush=True)
 sys.stdin.read()
 """
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        with subprocess.Popen([sys.executable, "-c", holder, shared[0].with_suffix(".lock")],
+        with subprocess.Popen([sys.executable, "-c", holder, entries["Leaf"].with_suffix(".lock")],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:
             if owner.stdout.readline().strip() != "locked":
                 raise SystemExit("Could not lock a shared dependency")
             try:
                 jobs = [pool.submit(build, f"race {i}", project, None, offline=True, log=logs[i])
                         for i, project in enumerate([first, second])]
-                deadline = time.monotonic() + 60
-                while not all(p.exists() and "swiftdepot: waiting for" in p.read_text() for p in logs):
+                deadline = time.monotonic() + 120
+                waiting = "swiftdepot: waiting for Leaf from another build"
+                while not all(p.exists() and waiting in p.read_text(errors="replace") for p in logs):
                     if any(job.done() for job in jobs) or time.monotonic() > deadline:
-                        raise SystemExit("Both builds must wait on a common artifact")
+                        raise SystemExit("Both builds must wait for Leaf after exhausting ready work")
                     time.sleep(0.05)
+                # Check the shared store while the lock is *still held*. An
+                # elapsed-time comparison cannot establish this ordering.
+                if (owner.poll() is not None or not (entries["Extra"] / "record.json").is_file()
+                        or entries["Leaf"].exists() or entries["Kit"].exists()):
+                    raise SystemExit("Expected only Extra to be published before releasing Leaf")
+                # Neither client may monopolize Kit while waiting on Leaf.
+                # Extra must already be available for the next consumer.
+                for name in ("Kit", "Extra"):
+                    with entries[name].with_suffix(".lock").open("a") as probe:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # A record on disk is only useful if another project can
+                # consume it before either producer finishes building its app.
+                read = build("reader", reader, ["Extra"])
+                if (owner.poll() is not None or any(job.done() for job in jobs)
+                        or read["contended"] or read["dependency_build_ms"]):
+                    raise SystemExit("Reader must reuse Extra while both clients still wait on Leaf")
+                print(f"{backend}: Reader ran with Extra while Leaf and Kit were blocked", flush=True)
             finally:
                 owner.stdin.close()
         a, b = [job.result() for job in jobs]
-    if (sorted(a["published"] + b["published"]) != ["Extra", "Kit", "Leaf"]
+    if (b["batches"][0] != ["Extra"] or "Leaf" not in b["contended"]
+            or sorted(a["published"] + b["published"]) != ["Extra", "Kit", "Leaf"]
             or not (a["joined"] or b["joined"]) or a["linked"] != ["Kit", "Leaf"]
             or b["linked"] != ["Extra", "Kit", "Leaf"]):
         raise SystemExit(f"Expected one producer per target: {a} {b}")
@@ -103,7 +140,7 @@ def project_consumer(root, binary, first, env, release):
     print("xcode project: reused both package-scheme libraries and ran Client", flush=True)
 
 
-def compare(root, binary, backend, clients, env, release):
+def compare(root, binary, backend, clients, reader, env, release):
     first, second, changed, fork, transitive = clients
     cache = root / "cache"
     xcode = backend == "xcode"
@@ -160,6 +197,9 @@ def compare(root, binary, backend, clients, env, release):
         if details.get("fallback") or (want is not None and (
                 set(hits) != set(want) or set(details["published"]) != set(learn))):
             raise SystemExit(f"Unexpected artifact selection: {details}\n{notes}")
+        if (sorted(m for batch in details["batches"] for m in batch) != details["published"]
+                or (want is not None and len(details["batches"]) != int(bool(learn)))):
+            raise SystemExit(f"Unexpected dependency batches: {details}")
         products = Path(details["products_path"])
         workspace = Path(report["packages_path"])
         if list((workspace / "checkouts").glob("*/SwiftDepot")):
@@ -178,7 +218,11 @@ def compare(root, binary, backend, clients, env, release):
             if archs != ["arm64"]:
                 raise SystemExit(f"Expected an arm64 Release consumer, got {archs}")
         expected = f"{name} {'alternate' if alternate else 'normal'} {value} 42"
-        if actual[0] != expected or (project != first and actual[-1] != "from the bundle"):
+        if project == reader:
+            valid = actual == ["from the bundle"]
+        else:
+            valid = actual and actual[0] == expected and (project == first or actual[-1] == "from the bundle")
+        if not valid:
             raise SystemExit(f"Wrong output from {label}: {actual}")
         return details
 
@@ -201,7 +245,7 @@ def compare(root, binary, backend, clients, env, release):
             raise SystemExit("Expected Release products")
         build("warm", second, ["Kit", "Leaf", "Extra"], offline=True)
         return
-    simultaneous(root, cache, backend, build, first, second, info["environment"])
+    simultaneous(root, cache, backend, build, first, second, reader, info["environment"])
     build("revision", changed, ["Leaf", "Extra"], learn=["Kit"])
     build("fork", fork, ["Leaf", "Extra"], learn=["Kit"])
     build("import", transitive, ["Extra"], learn=["Kit", "Leaf"], value="new")
@@ -256,8 +300,9 @@ def main():
         for client in clients[1:]:
             with (client / "Sources" / client.name / "main.swift").open("a") as source:
                 source.write("\nimport Extra\nprint(try message())\n")
+        reader = None if args.release_smoke else extra_consumer(root, env)
         for backend in (["xcode", "swiftpm"] if args.backend == "both" else [args.backend]):
-            compare(root, binary, backend, clients, env, args.release_smoke)
+            compare(root, binary, backend, clients, reader, env, args.release_smoke)
 
 
 if __name__ == "__main__":

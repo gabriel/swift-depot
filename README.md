@@ -186,10 +186,11 @@ the checkout root.
 
 1. SwiftDepot validates a new graph with the native resolver. It reads the
    native build plan to find supported Swift libraries that the app needs.
-2. It reuses verified static libraries and builds the missing ones together
-   in a temporary package. A concurrent build waits for the first producer
-   of a shared target and checks its result. An interrupted producer releases
-   its locks so another build can finish the work.
+2. It reuses verified static libraries and groups the remaining work by
+   product. If another process is building Leaf, a product that imports
+   Leaf waits. An independent product can build and publish immediately.
+   SwiftDepot checks the shared result and takes over if the producer exits
+   without publishing.
 3. SwiftDepot publishes the libraries **before the app starts**. Xcode or
    SwiftPM uses private copies, processes resources and builds any remaining
    source targets. A failed app build leaves published libraries available.
@@ -449,20 +450,31 @@ Package.resolved + project or manifest + toolchain
    private workspace lock through compilation and rechecks the graph inputs
    and native dependency records. A stable per-pin input path lets the
    compiler reuse jobs independently of the consuming graph fingerprint.
-   With `--precompiled`, SwiftDepot first looks up each eligible library,
-   prepares missing ones together and publishes them before the app build.
+   With `--precompiled`, SwiftDepot builds ready products together and
+   publishes each eligible library before starting the app build.
 
 ## Performance
 
-With warm caches and fresh scratch directories, `build --precompiled`
-saved time in **39 of 40 paired builds** across [five apps](docs/whitepaper.md#measurements).
-Median build time fell by **23.3% to 40.3%** for the four apps with 14–19
-eligible libraries. The app with two libraries saved 0.45 seconds (3.9%).
+When two macOS apps started with an empty library store and compiler
+cache, the [updated scheduler](docs/evaluation.md#concurrent-builds)
+reduced median lock wait from **15.35 to 3.34 seconds**. Both apps
+finished in **71.80 seconds**, down from 74.05 with
+[PR #14](https://github.com/gabriel/swift-depot/pull/14). One app started
+ten independent libraries while the other built the five they shared.
+When we reversed which app claimed the shared work, lock wait also fell
+but the pair took 1.0% longer.
 
-The first fill takes extra work. At the measured rates, the four larger
-graphs would recover that cost in two to four more fresh builds. In-place
-edits were faster in 16 of 30 pairs. See the [first-use and incremental
-results](docs/evaluation.md#paired-build-results) before choosing a default.
+For a single pair of builds, the ordinary path took 53.70 seconds.
+With the libraries prepared, the pair took 33.31 seconds.
+Preparation pays off when later builds can use the same entries.
+
+Across [five apps](docs/whitepaper.md#measurements), `build --precompiled`
+with prepared libraries won **39 of 40 fresh pairs**. Median time fell
+22.6% to 41.3% for the four projects with 14–19 eligible libraries and
+5.9% for the two-library project. In-place edits improved in 9 of 30
+pairs and no-ops in 12 of 30. For a long-lived checkout, measure your
+[edit loop and first-use cost](docs/evaluation.md#paired-build-results)
+before changing the default.
 
 In a [four-package Xcode benchmark](docs/evaluation.md#compiled-builds),
 fresh builds took a median **3.47 s with compiler reuse** and **4.06 s
@@ -540,12 +552,18 @@ For projects with Git pins, `build --precompiled` adds
 apps to check whether their build settings match. A plan miss in one app
 can still reuse libraries another app prepared. `published` lists newly
 built modules. `reused` includes `joined`, the hits found after taking
-a lock. `linked` lists the libraries observed in
-the consumer's build products. `workspace_path` and `products_path` locate the
+a lock. `batches` lists the modules requested in each native dependency
+build, in order. An empty list means no dependency build ran.
+`contended` lists the target locks SwiftDepot found busy. A lock can
+be free by the time independent work finishes, so `wait_ms` can still
+be zero. `linked` lists the libraries observed in the consumer's build
+products. `workspace_path` and `products_path` locate the
 build view and native products. The top-level `packages_path` always points
 to the original restored workspace. `plan_hit` indicates a cached target
-selection. `prepare_ms` includes `wait_ms`, `dependency_build_ms` and
-`publish_ms`. `native_build_ms` measures just the consumer command in this mode.
+selection. `prepare_ms` includes time waiting for locks (`wait_ms`), native
+dependency builds (`dependency_build_ms`) and publication (`publish_ms`).
+The counters add up time across batches. `native_build_ms` measures just
+the consumer command in this mode.
 `fallback: "source"` means preparation failed and the original native build
 ran. See stderr for the reason.
 

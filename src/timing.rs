@@ -3,7 +3,6 @@
 use crate::store;
 use anyhow::Result;
 use serde::Serialize;
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -33,7 +32,7 @@ pub struct Timings {
 }
 
 impl Timings {
-    pub fn lock(&self, path: &Path) -> Result<File> {
+    pub fn lock(&self, path: &Path) -> Result<store::Lock> {
         self.lock_wait.measure(|| store::lock(path))
     }
 

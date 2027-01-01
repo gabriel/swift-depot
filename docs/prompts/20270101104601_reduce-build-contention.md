@@ -11,3 +11,15 @@
 ## Follow-up prompt for GPT-6 Luna
 
 > In GPT-6 Luna, monitor the updated head of gabriel/swift-depot PR #16 on codex/reduce-build-contention, including the new limit on overlapping Xcode jobs. Wait for all Apple Silicon checks, verify the signed CLI tests on both backends and report the head, workflow and results. If a check fails, diagnose it, run focused tests, commit and push a fix and monitor again. Coordinate with me before changing Rust code or running local builds because benchmarks are active. Do not merge, release, delegate or modify app checkouts or benchmark data.
+
+## Follow-up prompt for GPT-6 Luna
+
+> Please trace the source snapshot failure read-only and suggest the smallest safe fix. Check whether the fixture changes its local Git remote between clients, whether a previous run saw the same failure, and whether the logged fetch error points to a transient runner problem. No local builds or edits yet. I will review the failure and coordinate any fix or rerun with you.
+
+## Follow-up prompt for GPT-6 Luna
+
+> Please fix the source snapshot race in this PR. A local Trace2 probe with the same Extra.git fixture on Git 2.55 and Apple Git 2.54 shows a detached git maintenance run --auto child at the end of the shallow fetch. Pass --no-auto-maintenance only on Pin::fetch and explain the extra process and possible snapshot race. Add a focused regression using the existing Git fixture and a real Trace2 child event (assert that our fetch ran and no maintenance child from it was launched). Keep full digest validation. I have logged your prompts, so include docs/prompts/20270101104601_reduce-build-contention.md, src/pins.rs and the test only. You may run focused Rust tests, fmt and lint locally. Commit, push and monitor the updated PR #16 through all checks. Do not rerun the outdated failed head, change app files, merge, release or delegate. Let me know the commit promptly so I can package the CLI.
+
+## Follow-up prompt for GPT-6 Luna
+
+> Please use tests/restore/git.rs and its existing Fixture::new().xcode(...).env("GIT_TRACE2_EVENT", &trace) to exercise the real child CLI. Avoid adding fetch_with_trace, production-only trace plumbing or a second fixture. The production change can be just the new option with a comment. Include my latest prompt log edit in the commit.

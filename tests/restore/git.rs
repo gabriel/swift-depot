@@ -39,6 +39,44 @@ fn global_fsmonitor_stays_out_of_cached_and_private_repositories() {
 }
 
 #[test]
+fn source_fetch_does_not_spawn_automatic_maintenance() {
+    let fixture = Fixture::new();
+    let trace = fixture.root.path().join("trace2.jsonl");
+    let packages = checked(
+        fixture
+            .xcode("trace", false)
+            .env("GIT_TRACE2_EVENT", &trace)
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        PathBuf::from(packages)
+            .join("checkouts/Kit/Package.swift")
+            .is_file()
+    );
+
+    let events = fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert!(events.iter().any(|event| {
+        event["event"] == "start"
+            && event["argv"].as_array().is_some_and(|argv| {
+                argv.iter().any(|arg| arg == "fetch")
+                    && argv.iter().any(|arg| arg == "--no-auto-maintenance")
+            })
+    }));
+    assert!(!events.iter().any(|event| {
+        event["event"] == "child_start"
+            && (event["child_class"] == "maintenance"
+                || event["argv"]
+                    .as_array()
+                    .is_some_and(|argv| argv.iter().any(|arg| arg == "maintenance")))
+    }));
+}
+
+#[test]
 fn an_orphan_gitlink_is_empty_but_configured_submodules_are_rejected() {
     let fixture = Fixture::new();
     let repo = fixture.root.path().join("Kit");

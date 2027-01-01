@@ -5,7 +5,7 @@ use super::{
     settings::{Platform, Settings},
 };
 use crate::store;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use std::fs;
@@ -77,6 +77,53 @@ impl Recipe {
     }
 }
 
+// Swift Build ordinarily links a relocatable object. Putting that object in
+// a static library makes the linker free to skip it when the app uses only
+// runtime discovery (e.g. NSClassFromString). One strong reference brings
+// in the whole member. Do not depend on a particular function or Swift ABI
+// signature. Extension symbols may name the extended type before the module.
+fn link_symbol<'a>(symbols: &'a str, module: &str) -> Option<&'a str> {
+    let component = format!("{}{module}", module.len());
+    symbols
+        .lines()
+        .filter(|line| {
+            line.contains(" external ")
+                && !line.contains("weak ")
+                && !line.contains("private ")
+                && !line.contains("(undefined)")
+        })
+        .filter_map(|line| line.split_ascii_whitespace().next_back())
+        .filter(|symbol| {
+            symbol.starts_with("_$s")
+                && symbol.contains(&component)
+                && symbol
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+        })
+        .min_by_key(|s| (s.len(), *s))
+}
+
+fn write_anchor(archive: &Path, dest: &Path, module: &str) -> Result<()> {
+    let output = Command::new("xcrun")
+        .args(["nm", "-gU", "-m"])
+        .arg(archive)
+        .output()?;
+    ensure!(output.status.success(), "inspecting library symbols");
+    let symbol = link_symbol(std::str::from_utf8(&output.stdout)?, module)
+        .context("missing a strong Swift symbol for the link anchor")?;
+    // Never call the symbol or assume its type. Only its address matters.
+    // Include the anchor in the slice digest and copy it into the private
+    // target alongside the native resource and dependency rules.
+    fs::write(
+        dest.join("SwiftDepotLink.c"),
+        format!(
+            "extern const char entry __asm__(\"{symbol}\");\n\
+             __attribute__((used)) static const void *const swiftdepot_link = &entry;\n"
+        ),
+    )?;
+    Ok(())
+}
+
 fn write_slice(products: &Path, dest: &Path, module: &str, platform: Platform) -> Result<()> {
     let simulator = platform == Platform::Simulator;
     let sdk = platform.sdk();
@@ -114,6 +161,7 @@ fn write_slice(products: &Path, dest: &Path, module: &str, platform: Platform) -
             .arg(slice.join(&lib))
             .arg(object),
     )?;
+    write_anchor(&slice.join(&lib), dest, module)?;
     // A static library avoids adding a framework or stub dylib to the app.
     // The native ProcessXCFramework task installs Headers into Products/include.
     fs::write(
@@ -142,6 +190,19 @@ mod tests {
     use super::*;
     use crate::build::precompiled::Layout;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn anchor_requires_a_strong_defined_symbol_owned_by_the_module() {
+        let ignored = "0 (__TEXT,__text) weak external _$s3KitA\n\
+                       0 (__TEXT,__text) private external _$s3KitB\n\
+                       (undefined) external _$s3KitC\n\
+                       0 (__TEXT,__text) external _$s3Kit\"bad\n\
+                       0 (__TEXT,__text) external _$s4ElseC";
+        assert_eq!(link_symbol(ignored, "Kit"), None);
+        let symbols =
+            format!("{ignored}\n0 (__TEXT,__text) external [no dead strip] _$sSi3KitE3addSiyF");
+        assert_eq!(link_symbol(&symbols, "Kit"), Some("_$sSi3KitE3addSiyF"));
+    }
 
     #[test]
     fn keys_track_transitive_commits_and_verify_artifact_bytes_and_environment() -> Result<()> {

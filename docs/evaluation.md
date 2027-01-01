@@ -18,6 +18,7 @@ incremental build as the comparison for a long-lived worktree.
 ```sh
 mise exec -- cargo build --locked --release
 python3 -B scripts/benchmark_precompiled.py --binary target/release/swiftdepot
+python3 -B scripts/benchmark_precompiled.py --release-smoke
 ```
 
 The [test](../scripts/benchmark_precompiled.py) creates local Git packages and
@@ -25,6 +26,13 @@ builds executable consumers through Xcode and SwiftPM. The second client adds
 a resource package and changes the graph. After removing the producer's
 scratch directory and compiler store, the second client must reuse Kit and
 Leaf, build only Extra and print the value read from its resource bundle.
+
+An Xcode project then reuses Kit and Leaf from the package build. Its only
+use of Kit is a class lookup by name. Without a reference that pulls the
+object from its static library, the app built successfully but the lookup
+failed. The fixture runs the executable and requires the class to be
+present. The shorter Release check disables SwiftDepot's compiler cache
+and also exercises SwiftPM's default product selection.
 
 The concurrency check takes an OS lock in a separate process, removes the
 libraries and starts two clients. Both must reach the lock before that
@@ -55,8 +63,9 @@ different package graphs. The apps and their source repositories are private.
   separately from the paired samples. The cost includes the app itself.
 - **Fresh.** Delete scratch and derived products between runs. For Xcode,
   make the same APFS clone of the compiler cache after both primers for
-  each arm. For SwiftPM, use the default engine in both arms. Retain the
-  package store. Only the candidate uses previously prepared libraries.
+  each arm. For SwiftPM, leave the baseline on its default engine. The
+  candidate explicitly selects Swift Build for the private view. Retain
+  the package store. Only the candidate uses previously prepared libraries.
 - **No-op and edit.** Reuse each arm's private scratch after a fresh build.
   Check that a no-op preserves the selected app object, add a private Swift
   declaration, require the object to rebuild and restore the source bytes.

@@ -59,11 +59,11 @@ impl Tree<'_> {
         self.checks.verify(dst, expected)
     }
 
-    fn anchor(&self, root: &Path) -> Result<()> {
+    fn anchor(&self, root: &Path, source: &[u8]) -> Result<()> {
         let link = root.join("SwiftDepotLink");
         self.dir(&link)?;
         self.dir(&link.join("include"))?;
-        self.file(&link.join("link.c"), b"/* SwiftDepot link anchor */\n")?;
+        self.file(&link.join("link.c"), source)?;
         ensure!(
             fs::read_dir(&link)?.count() == 2 && fs::read_dir(link.join("include"))?.count() == 0,
             "unexpected anchor file"
@@ -77,15 +77,15 @@ impl Tree<'_> {
         &self,
         src: &Path,
         dst: &Path,
-        resources: &[PathBuf],
+        resources: &[(PathBuf, Vec<u8>)],
         overlay: Option<&str>,
     ) -> Result<()> {
         if overlay.is_none() {
             self.dir(dst)?;
         }
         let mut count = usize::from(overlay.is_some());
-        if resources.iter().any(|p| p == src) {
-            self.anchor(dst)?;
+        if let Some((_, source)) = resources.iter().find(|(p, _)| p == src) {
+            self.anchor(dst, source)?;
             count += 1;
         }
         // An Xcode package scheme can create .swiftpm/xcode in a private
@@ -113,7 +113,7 @@ impl Tree<'_> {
                 let manifest =
                     products::overlay_manifest(&fs::read_to_string(item.path())?, overlay);
                 self.file(&dest, manifest.as_bytes())?;
-            } else if resources.iter().any(|p| p.starts_with(item.path())) {
+            } else if resources.iter().any(|(p, _)| p.starts_with(item.path())) {
                 ensure!(item.file_type()?.is_dir(), "unsupported source directory");
                 self.mirror(&item.path(), &dest, resources, None)?;
             } else {
@@ -140,12 +140,12 @@ impl Tree<'_> {
             let recipe = &hit.record.recipe;
             let path = binaries.join(format!("{}.xcframework", recipe.binary()));
             self.copy(&hit.path, &path, &hit.record.digest)?;
+            let source = fs::read(path.join("SwiftDepotLink.c"))?;
             let mode = match &recipe.layout {
-                Layout::Binary => "binary",
                 Layout::Link => {
                     let link = binaries.join(format!("{}-link", recipe.module));
                     self.dir(&link)?;
-                    self.anchor(&link)?;
+                    self.anchor(&link, &source)?;
                     count += 1;
                     "link"
                 }
@@ -158,7 +158,7 @@ impl Tree<'_> {
                             && original.is_dir(),
                         "invalid resource target path"
                     );
-                    resources.push(original);
+                    resources.push((original, source));
                     "resources"
                 }
             };

@@ -5,12 +5,11 @@ do {
     package.targets = package.targets.flatMap { target -> [Target] in
         let name = target.name
         guard let mode = modes[name] else { return [target] }
-        let binary = mode == "binary" ? name : "SwiftDepotBinary_" + name
+        let binary = "SwiftDepotBinary_" + name
         let library = Target.binaryTarget(name: binary, path: "SwiftDepot/\(binary).xcframework")
-        if mode == "binary" { return [library] }
 
-        // A binary target cannot have dependencies or resources. Keep the
-        // original target name so Bundle.module looks up the same bundle.
+        // The link anchor pulls the original Swift object into the image.
+        // Keep the original name so Bundle.module finds the same bundle.
         let resources = mode == "resources"
         let link = Target.target(
             name: name,

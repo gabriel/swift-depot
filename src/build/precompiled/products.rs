@@ -50,19 +50,12 @@ impl BuildGraph {
                     }
                 }
             }
-            // Not every Xcode writes a build request for an index query.
+            // Xcode can finish the query before its optional build request
+            // appears. The index response already identifies the targets.
             for entry in fs::read_dir(cache)? {
                 let request = entry?.path().join("build-request.json");
-                if !request.is_file() {
-                    continue;
-                }
-                let data: Value = serde_json::from_slice(&fs::read(request)?)?;
-                if let Some(targets) = data["configuredTargets"].as_array() {
-                    graph.roots.extend(
-                        targets
-                            .iter()
-                            .filter_map(|t| t["guid"].as_str().map(str::to_owned)),
-                    );
+                if request.is_file() {
+                    graph.roots.extend(configured_targets(&fs::read(request)?)?);
                 }
             }
             if graph.roots.is_empty() {
@@ -144,6 +137,22 @@ impl BuildGraph {
     }
 }
 
+fn configured_targets(request: &[u8]) -> Result<Vec<String>> {
+    let data: Value = match serde_json::from_slice(request) {
+        Ok(data) => data,
+        // An empty or partial write is equivalent to an absent build request.
+        // Discard it entirely and use the completed index response instead.
+        Err(err) if err.is_eof() => return Ok(vec![]),
+        Err(err) => return Err(err.into()),
+    };
+    Ok(data["configuredTargets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["guid"].as_str().map(str::to_owned))
+        .collect())
+}
+
 fn package_pif_command(directory: &Path, packages: &Path) -> Command {
     let mut cmd = Command::new("swift");
     cmd.args(["package", "--build-system", "swiftbuild", "--package-path"])
@@ -160,15 +169,12 @@ pub(super) fn capture<T: serde::de::DeserializeOwned>(mut cmd: Command) -> Resul
     if !output.status.success() {
         // Keep planner failures actionable without allowing an unexpectedly
         // large child-process diagnostic to flood CLI output or CI logs.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let mut tail = stderr.chars().rev().take(8193).collect::<Vec<_>>();
-        let truncated = tail.len() > 8192;
-        tail.truncate(8192);
-        let details = tail.into_iter().rev().collect::<String>();
+        let start = output.stderr.len().saturating_sub(8192);
+        let details = String::from_utf8_lossy(&output.stderr[start..]);
         anyhow::bail!(
             "native package planning failed ({}){}\n{}",
             output.status,
-            if truncated { " (stderr tail)" } else { "" },
+            if start > 0 { " (stderr tail)" } else { "" },
             details.trim()
         );
     }
@@ -287,7 +293,7 @@ pub(super) fn compatible(checkout: &Path) -> Result<bool> {
 
 // A target with resources keeps its source directory and original resource
 // rules. Locate the evaluated source group even for a custom target path.
-fn layout(node: &Node<'_>, link_settings: bool) -> Option<Layout> {
+fn layout(node: &Node<'_>) -> Option<Layout> {
     let phase = node.target["buildPhases"]
         .as_array()?
         .iter()
@@ -314,11 +320,7 @@ fn layout(node: &Node<'_>, link_settings: bool) -> Option<Layout> {
             .as_str()
             .is_some_and(|s| s.starts_with("PACKAGE-RESOURCE:"))
     }) {
-        return Some(if edges.is_empty() && !link_settings {
-            Layout::Binary
-        } else {
-            Layout::Link
-        });
+        return Some(Layout::Link);
     }
     let root = Path::new(node.project["projectDirectory"].as_str()?);
     let source = Path::new(source["path"].as_str()?).canonicalize().ok()?;
@@ -336,7 +338,7 @@ fn layout(node: &Node<'_>, link_settings: bool) -> Option<Layout> {
 pub(super) fn discover(build: &Build, packages: &Path, pins: &[Pin], temp: &Path) -> Result<Jobs> {
     let pif = BuildGraph::read(build, packages, temp)?;
     let mut graph = HashMap::new();
-    let mut eligible = BTreeMap::new();
+    let mut eligible = BTreeSet::new();
     let mut visited = BTreeSet::new();
     for project in &pif.projects {
         let Some(id) = project["guid"]
@@ -360,9 +362,7 @@ pub(super) fn discover(build: &Build, packages: &Path, pins: &[Pin], temp: &Path
         );
         ensure!(visited.insert(id), "multiple build plans for a package");
         if compatible(&checkout)? {
-            let linker_settings =
-                fs::read_to_string(checkout.join("Package.swift"))?.contains("linkerSettings:");
-            eligible.insert(id, linker_settings);
+            eligible.insert(id);
         }
         for signature in project["targets"]
             .as_array()
@@ -424,10 +424,8 @@ pub(super) fn discover(build: &Build, packages: &Path, pins: &[Pin], temp: &Path
                 let Some(module) = guid.strip_prefix("PACKAGE-TARGET:") else {
                     continue;
                 };
-                let Some(&linker_settings) = eligible.get(dep.pin.identity.as_str()) else {
-                    continue;
-                };
-                if !module_name(module)
+                if !eligible.contains(dep.pin.identity.as_str())
+                    || !module_name(module)
                     || dep.target["name"] != module
                     || dep.target["productTypeIdentifier"]
                         != "org.swift.product-type.library.static"
@@ -435,7 +433,7 @@ pub(super) fn discover(build: &Build, packages: &Path, pins: &[Pin], temp: &Path
                     continue;
                 }
                 if let Some(inputs) = dependencies(&graph, guid)
-                    && let Some(layout) = layout(dep, linker_settings)
+                    && let Some(layout) = layout(dep)
                 {
                     modules.insert(module.to_owned());
                     recipes.entry(module).or_insert(Recipe {
@@ -477,12 +475,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unfinished_index_requests_do_not_supply_partial_roots() -> Result<()> {
+        let complete = br#"{"configuredTargets":[{"guid":"A"},{"guid":"B"}]}"#;
+        assert_eq!(configured_targets(complete)?, ["A", "B"]);
+        assert!(configured_targets(b"")?.is_empty());
+        assert!(configured_targets(&complete[..complete.len() - 1])?.is_empty());
+        assert!(configured_targets(b"{!}").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn capture_includes_bounded_native_stderr() {
         let mut command = Command::new("sh");
-        command.args(["-c", "printf 'planner detail' >&2; exit 7"]);
+        command.args(["-c", "printf 'begin%09000dplanner detail' 0 >&2; exit 7"]);
         let error = capture::<Value>(command).unwrap_err().to_string();
         assert!(error.contains("native package planning failed (exit status: 7)"));
-        assert!(error.contains("planner detail"));
+        assert!(error.contains("stderr tail"));
+        assert_eq!(error.lines().last().unwrap().len(), 8192);
+        assert!(error.ends_with("planner detail"));
     }
 
     #[test]

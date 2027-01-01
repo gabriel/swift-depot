@@ -25,6 +25,12 @@ def libraries(root, env, *, resources=False):
         source = repo / "Sources" / name / f"{name}.swift"
         source.parent.mkdir(parents=True)
         bundle = ""
+        if resources and name == "Kit":
+            contents += """
+import Foundation
+@objc(SwiftDepotFixtureRegistration)
+public final class Registration: NSObject {}
+"""
         if resources and name == "Extra":
             (source.parent / "value.txt").write_text("from the bundle")
             catalog = source.parent / "Documentation.docc"

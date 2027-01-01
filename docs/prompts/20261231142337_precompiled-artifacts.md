@@ -22,6 +22,8 @@
 
 ## Follow-up prompt for GPT-6 Luna
 
+The temporary benchmark directory is abbreviated as `$WORK`.
+
 > Please keep local Xcode builds paused while the serial measurements finish. The same signed fixture has already passed twice locally on Xcode 27.3 (log in $WORK/logs/fixtureJ2). Inspect planner arguments for compatibility with CI's Xcode, and improve diagnostic stderr for planning and fixture failures as needed. Please report your diagnosis and intended edits before pushing so I can include prompt records. You can use remote CI for the Xcode 26-specific checks.
 
 ## Follow-up prompt for GPT-6 Luna
@@ -30,12 +32,12 @@
 
 ## Follow-up prompt for GPT-6 Luna
 
-> The prompt is already in the log. Please include that modification with your fix. CI showed `PIF generation is not applicable to the native build system.` Please explicitly request `--build-system swiftbuild` on both the SwiftPM dump-pif command and the SwiftPM build when using a precompiled view, covering producer and consumer. Leave non-precompiled and source fallback builds unchanged. Add focused coverage, push with the updated prompt log, and keep monitoring. Please report whether Swift 6.3 needs further compatibility work.
-
-## Follow-up prompt for GPT-6 Luna
-
 > I see the new error, PIF generation is not applicable to the native build system. Please explicitly request --build-system swiftbuild on both the SwiftPM dump-pif command and the SwiftPM build when using a precompiled view, covering producer and consumer. Leave non-precompiled and source fallback builds unchanged. Add focused coverage, push with the updated prompt log, and keep monitoring. Please let me know if 6.3 needs further compatibility work.
 
 ## Follow-up prompt for GPT-6 Luna
 
 > The prompt is already in the log. Please include that modification with your fix.
+
+## Follow-up prompt for GPT-6 Luna
+
+> In GPT-6 Luna, monitor the latest head of gabriel/swift-depot PR #14 after the runtime-linking and Xcode index fixes. Verify all Apple Silicon checks including the signed archive and runtime-only Xcode project. If CI fails, diagnose and fix it on codex/precompiled-artifacts, run focused tests, commit, push and monitor again. Coordinate before running local builds or changing measured code since the five-app series is running. Report the final head, workflow link and result. Do not merge, release, delegate or modify app checkouts.

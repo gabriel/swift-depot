@@ -46,18 +46,13 @@ struct Recipe {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Layout {
-    Binary,
     Link,
     Resources(PathBuf),
 }
 
 impl Recipe {
     fn binary(&self) -> String {
-        if self.layout == Layout::Binary {
-            self.module.clone()
-        } else {
-            format!("SwiftDepotBinary_{}", self.module)
-        }
+        format!("SwiftDepotBinary_{}", self.module)
     }
 }
 

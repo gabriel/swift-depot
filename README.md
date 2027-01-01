@@ -206,7 +206,9 @@ Swift Build. Device and simulator use separate artifacts. Local packages,
 C targets, plugins and unsupported manifests stay with the native build.
 The first fill adds work. Measure a fresh worktree and a no-op build before
 adopting it for your workflow. See the [whitepaper](docs/whitepaper.md)
-for assumptions, failure handling and measurements.
+for assumptions, failure handling and measurements. To read it offline
+as a single page, run `uv run scripts/whitepaper.py` from a checkout
+and open `target/whitepaper/index.html`.
 
 ### Share compiled dependencies by commit
 

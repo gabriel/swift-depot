@@ -67,6 +67,10 @@ resolver approved for this particular project. A separate plan records
 which libraries this consumer needs. Neither the receipt nor the plan is
 a substitute for verifying the selected artifact.
 
+Use the effective setting when two spellings mean the same thing. For
+example, explicitly naming the developer directory that `xcode-select`
+already selects should give the same key as leaving `DEVELOPER_DIR` unset.
+
 ## The build
 
 1. **Restore.** SwiftDepot reads the project's lockfile, checks the exact
@@ -76,6 +80,8 @@ a substitute for verifying the selected artifact.
    format (PIF) produced by Xcode or SwiftPM. It walks from the requested
    product through local targets to remote library products. The app's
    sources and script phases stay out of the dependency build.
+   If Xcode's optional build request is missing or incomplete, SwiftDepot
+   uses the completed index response to identify the requested targets.
 3. **Claim.** SwiftDepot verifies shared entries. It takes a file lock per
    missing target in a consistent order, then checks again. Another process
    may have filled that entry. The order prevents two overlapping batches
@@ -93,11 +99,20 @@ a substitute for verifying the selected artifact.
    targets, copy resources, run app scripts and link the executable. The
    original manifests and the user's project files stay unchanged.
 
-For a simple library, the generated binary target replaces the source
-target. For dependencies with resources or link requirements, a small C
-target retains the original name and edges. This keeps native bundle names,
-`Bundle.module` lookups and linker settings working. There is no additional
-dynamic framework to embed at runtime.
+### Why a successful link can still drop code
+
+An app can find a class by name at runtime without ever naming it in a
+linker reference. Swift Build normally supplies a relocatable object.
+Once that object sits in a static archive, the linker can skip it. Even a
+successful build can then return `nil` from `NSClassFromString`.
+
+SwiftDepot uses `nm` to find a strong Swift definition in the module.
+A tiny generated C target takes its address without calling it. That
+reference pulls the single object out of the archive. The target keeps
+the original name, dependencies, resource rules and linker settings, so
+`Bundle.module` still works. The integrity check covers the C source too.
+If SwiftDepot cannot find a suitable symbol, it falls back to a source
+build. There is no dynamic framework to embed.
 
 ## Assumptions and limits
 
@@ -149,6 +164,7 @@ following on Apple Silicon with Xcode selected.
 ```sh
 mise exec -- cargo build --locked --release
 python3 -B scripts/benchmark_precompiled.py --binary target/release/swiftdepot
+python3 -B scripts/benchmark_precompiled.py --release-smoke
 ```
 
 The [fixture](../scripts/benchmark_precompiled.py) creates local Git remotes.
@@ -156,7 +172,8 @@ It deletes the producer's build directory and compiler cache, then runs a
 second executable with a different lockfile. The checks cover concurrent
 misses, an abandoned lock, a changed commit, a fork, a transitive API
 change, compiler flags, a resource bundle, damage to a cached archive and
-a failing app. Each successful consumer must print the expected values.
+a failing app. A separate Xcode project looks up a class solely by name.
+Each successful consumer must print the expected values.
 
 For a real project, use [the CLI examples](../README.md#build-dependencies-first)
 and inspect `stats.build.precompiled` with `--json-stats`. Compare wall time

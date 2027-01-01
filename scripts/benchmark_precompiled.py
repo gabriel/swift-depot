@@ -55,7 +55,56 @@ sys.stdin.read()
         raise SystemExit(f"Expected one producer per target: {a} {b}")
 
 
-def compare(root, binary, backend, clients, env):
+def project_consumer(root, binary, first, env, release):
+    """Replay Xcode package-scheme artifacts from an actual .xcodeproj with a different graph."""
+    project = root / "Client.xcodeproj"
+    lock = project / "project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+    lock.parent.mkdir(parents=True)
+    original = (first / "Package.resolved").read_bytes()
+    lock.write_bytes(original)
+    revision, = (p["state"]["revision"] for p in json.loads(original)["pins"]
+                 if p["identity"] == "revision-kit")
+    fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/Binary.pbxproj"
+    pbx = fixture.read_text().replace("BinaryKit.git", "revision-kit.git").replace("BinaryKit", "Kit")
+    pbx = pbx.replace("kind = exactVersion; version = 1.0.0;", f'kind = revision; revision = "{revision}";')
+    if release:
+        pbx = pbx.replace("Debug", "Release")
+    (project / "project.pbxproj").write_text(pbx)
+    # This client uses only runtime discovery. A lazy archive can silently
+    # drop classes that the ordinary SwiftPM object would register.
+    (root / "main.swift").write_text(
+        'import Foundation\nprint(NSClassFromString("SwiftDepotFixtureRegistration") != nil)\n'
+    )
+
+    # In Debug let the project choose its default configuration. Changing the output
+    # directory or naming the selected Xcode explicitly should still hit.
+    developer = subprocess.check_output(["xcode-select", "-p"], env=env, text=True).strip()
+    env = dict(env, DEVELOPER_DIR=developer)
+    derived = root / "New private outputs"
+    args = [binary, "--cache", root / "cache", "--scratch", root / "project", "--json-stats",
+            "--incremental", "build", "--precompiled"]
+    if release:
+        args.append("--no-compiler-cache")
+    args += ["xcode", project, "--scheme", "Client", "--", "-derivedDataPath", derived]
+    if release:
+        args += ["-configuration", "Release", "ARCHS=arm64"]
+    args += ["-destination", "platform=macOS,arch=arm64", "CODE_SIGNING_ALLOWED=NO"]
+    result = subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, timeout=300)
+    if result.returncode:
+        raise SystemExit(f"Project build failed\n{result.stderr[-2400:]}")
+    stats = json.loads(result.stdout)["stats"]["build"]["precompiled"]
+    expected = ["Kit", "Leaf"]
+    if (stats["linked"] != expected or stats["reused"] != expected or stats["published"]
+            or stats.get("fallback") or lock.read_bytes() != original):
+        notes = [s for s in result.stderr.splitlines() if s.startswith("swiftdepot:")]
+        raise SystemExit(f"Project did not reuse the package libraries: {stats}\n{notes}")
+    client = derived / "Build/Products" / ("Release" if release else "Debug") / "Client"
+    if subprocess.check_output([client], text=True, cwd=root, env=env).strip() != "true":
+        raise SystemExit("A runtime-only dependency was dropped by the linker")
+    print("xcode project: reused both package-scheme libraries and ran Client", flush=True)
+
+
+def compare(root, binary, backend, clients, env, release):
     first, second, changed, fork, transitive = clients
     cache = root / "cache"
     xcode = backend == "xcode"
@@ -69,14 +118,18 @@ def compare(root, binary, backend, clients, env):
         args = [binary, "--cache", cache, "--scratch", scratch, "--json-stats", "--incremental"]
         if offline:
             args.append("--offline")
-        args += ["build", "--precompiled", "package", "."]
+        args += ["build", "--precompiled"]
+        if release:
+            args.append("--no-compiler-cache")
+        args += ["package", "."]
         if xcode:
-            args += ["--scheme", name, "--", "-configuration", "Debug", "-destination",
-                     "platform=macOS,arch=arm64", "CODE_SIGNING_ALLOWED=NO"]
+            args += ["--scheme", name, "--", "-configuration"]
+            args += ["Release", "ARCHS=arm64"] if release else ["Debug"]
+            args += ["-destination", "platform=macOS,arch=arm64", "CODE_SIGNING_ALLOWED=NO"]
             if alternate:
                 args += ["SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG ALTERNATE"]
         else:
-            args += ["--", "--product", name]
+            args += ["--", "-c", "release"] if release else ["--", "--product", name]
             if alternate:
                 args += ["-Xswiftc", "-DALTERNATE"]
         start = time.perf_counter()
@@ -133,6 +186,15 @@ def compare(root, binary, backend, clients, env):
     info = build("second", second, ["Kit", "Leaf"], learn=["Extra"])
     if ids["first"] == ids["second"]:
         raise SystemExit("The consumers must have different dependency graphs")
+    if xcode:
+        if compiler.exists():
+            shutil.rmtree(compiler)
+        project_consumer(root, binary, first, env, release)
+    if release:
+        if Path(info["products_path"]).name != "Release":
+            raise SystemExit("Expected Release products")
+        build("warm", second, ["Kit", "Leaf", "Extra"], offline=True)
+        return
     simultaneous(root, cache, backend, build, first, second, info["environment"])
     build("revision", changed, ["Leaf", "Extra"], learn=["Kit"])
     build("fork", fork, ["Leaf", "Extra"], learn=["Kit"])
@@ -173,6 +235,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/swiftdepot"))
     parser.add_argument("--backend", choices=("xcode", "swiftpm", "both"), default="both")
+    parser.add_argument("--release-smoke", action="store_true",
+                        help="Run a shorter Release replay without SwiftDepot compiler caching")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="SwiftDepot binaries ") as tmp:
@@ -187,7 +251,7 @@ def main():
             with (client / "Sources" / client.name / "main.swift").open("a") as source:
                 source.write("\nimport Extra\nprint(try message())\n")
         for backend in (["xcode", "swiftpm"] if args.backend == "both" else [args.backend]):
-            compare(root, binary, backend, clients, env)
+            compare(root, binary, backend, clients, env, args.release_smoke)
 
 
 if __name__ == "__main__":

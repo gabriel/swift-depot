@@ -260,7 +260,7 @@ impl Settings {
             "SDK build unavailable"
         );
         let mut fields: Vec<&[u8]> = vec![
-            b"swiftdepot-dependency-build-v1",
+            b"swiftdepot-dependency-build-v2",
             &graph.toolchain,
             &other_version,
             &sdk_build.stdout,
@@ -273,8 +273,12 @@ impl Settings {
                 b"default"
             },
         ];
+        let developer = toolchain::developer_directory()
+            .map(|d| d.as_os_str().to_owned())
+            .or_else(|| env::var_os("DEVELOPER_DIR"))
+            .unwrap_or_default();
+        fields.push(developer.as_encoded_bytes());
         let vars = [
-            "DEVELOPER_DIR",
             "TOOLCHAINS",
             "SDKROOT",
             "MACOSX_DEPLOYMENT_TARGET",

@@ -9,6 +9,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 fn version(program: &str, flag: &str) -> Result<Vec<u8>> {
     let output = Command::new(program).arg(flag).output()?;
@@ -33,15 +34,26 @@ pub fn xcode() -> Result<Vec<u8>> {
     selected_xcode().map_or_else(|| version("xcodebuild", "-version"), Ok)
 }
 
+// xcode-select resolves both an implicit default and DEVELOPER_DIR. Reuse
+// the same selection for the version and the build key in this invocation.
+pub fn developer_directory() -> Option<&'static Path> {
+    static DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIRECTORY
+        .get_or_init(|| {
+            let output = version("/usr/bin/xcode-select", "-p").ok()?;
+            let path = PathBuf::from(std::str::from_utf8(&output).ok()?.trim());
+            path.is_absolute().then_some(path)
+        })
+        .as_deref()
+}
+
 // Avoid starting Xcode just to identify the compiler on a warm restore.
 // Keep the exact same key as `xcodebuild -version`.
 fn selected_xcode() -> Option<Vec<u8>> {
     if !system_launcher("xcodebuild") {
         return None;
     }
-    let developer = version("/usr/bin/xcode-select", "-p").ok()?;
-    let directory = Path::new(std::str::from_utf8(&developer).ok()?.trim());
-    let plist = directory.parent()?.join("version.plist");
+    let plist = developer_directory()?.parent()?.join("version.plist");
     xcode_version(&fs::read_to_string(plist).ok()?)
 }
 

@@ -35,6 +35,31 @@ pub(super) fn arguments(input: &Input) -> Result<Vec<OsString>> {
     Ok(args)
 }
 
+// Only the static object and Swift module leave this disposable workspace.
+// Indexing it and compiling shaders for a bundle that the consumer creates
+// again both waste work. Keep explicit overrides and the real build intact.
+fn library_only(args: &mut Vec<OsString>, xcode: bool) {
+    if xcode {
+        for (setting, value) in [
+            ("COMPILER_INDEX_STORE_ENABLE", "NO"),
+            ("EXCLUDED_SOURCE_FILE_NAMES", "$(inherited) *.metal"),
+        ] {
+            if !args
+                .iter()
+                .any(|a| a.as_encoded_bytes().starts_with(setting.as_bytes()))
+                && std::env::var_os(setting).is_none()
+            {
+                args.push(format!("{setting}={value}").into());
+            }
+        }
+    } else if !args
+        .iter()
+        .any(|a| a.as_encoded_bytes().ends_with(b"-index-store"))
+    {
+        args.push("--disable-index-store".into());
+    }
+}
+
 fn manifest(directory: &Path, graph: &Graph, products: &[&Product]) -> Result<()> {
     let mut packages = BTreeSet::new();
     let mut imports = BTreeSet::new();
@@ -107,6 +132,7 @@ impl Plan {
         let view = self.mount(graph, &remote, checks, temp.join("Packages"))?;
         let xcode = original.input.is_xcode();
         let mut extra = arguments(&original.input)?;
+        library_only(&mut extra, xcode);
         if xcode {
             if !extra.iter().any(|arg| arg == "-destination") {
                 extra.extend([
@@ -173,6 +199,24 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_build_respects_explicit_index_and_source_settings() {
+        let original = [
+            "COMPILER_INDEX_STORE_ENABLE=YES",
+            "EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*]=other.swift",
+        ]
+        .map(OsString::from);
+        let mut extra = original.to_vec();
+        library_only(&mut extra, true);
+        assert_eq!(extra, original);
+        let mut swift = vec!["--enable-index-store".into()];
+        library_only(&mut swift, false);
+        assert_eq!(swift, ["--enable-index-store"]);
+        let mut defaults = vec![];
+        library_only(&mut defaults, false);
+        assert_eq!(defaults, ["--disable-index-store"]);
+    }
 
     #[test]
     fn stage_preserves_flags_and_removes_consumer_outputs_and_product_selection() -> Result<()> {

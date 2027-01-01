@@ -85,7 +85,7 @@ sys.stdin.read()
             finally:
                 owner.stdin.close()
         a, b = [job.result() for job in jobs]
-    if (b["batches"][0] != ["Extra"] or "Leaf" not in b["contended"]
+    if (a["coalesced"] or b["coalesced"] or b["batches"][0] != ["Extra"] or "Leaf" not in b["contended"]
             or sorted(a["published"] + b["published"]) != ["Extra", "Kit", "Leaf"]
             or not (a["joined"] or b["joined"]) or a["linked"] != ["Kit", "Leaf"]
             or b["linked"] != ["Extra", "Kit", "Leaf"]):

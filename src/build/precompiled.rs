@@ -67,6 +67,7 @@ pub(super) struct Stats {
     published: Vec<String>,
     joined: Vec<String>,
     contended: BTreeSet<String>,
+    coalesced: bool,
     batches: Vec<Vec<String>>,
     linked: Vec<String>,
     prepare_ms: u128,

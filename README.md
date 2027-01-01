@@ -189,8 +189,10 @@ the checkout root.
 2. It reuses verified static libraries and groups the remaining work by
    product. If another process is building Leaf, a product that imports
    Leaf waits. An independent product can build and publish immediately.
-   SwiftDepot checks the shared result and takes over if the producer exits
-   without publishing.
+   When several keys are busy and more work would remain than can start
+   now, SwiftDepot can wait once to avoid an extra native build. It drops
+   all claims before waiting, verifies each shared result and takes over
+   if a producer exits without publishing.
 3. SwiftDepot publishes the libraries **before the app starts**. Xcode or
    SwiftPM uses private copies, processes resources and builds any remaining
    source targets. A failed app build leaves published libraries available.
@@ -363,6 +365,15 @@ They still verify workspace state, file paths and symlinks. When the
 expected digest and metadata match, SwiftDepot skips reading file contents
 for that tree. A changed tree gets a full check. Fresh copies, downloads and
 project-supplied local frameworks always get full content checks.
+
+For Xcode builds, start with `--incremental` on the **first** build in
+new scratch space. Apple Swift 6.4 can mark a module's files unfinished
+even when Xcode has restored them all from its compiler cache. That can
+make a small first edit recompile the entire module. SwiftDepot can
+[correct that build record](docs/whitepaper.md#the-first-edit-after-a-cache-hit)
+in its own new arm64 Debug DerivedData. It leaves existing builds,
+custom `-derivedDataPath` directories and unfamiliar formats alone.
+Omit `--incremental` to leave the driver's records untouched.
 
 This shortcut relies on trustworthy file identities and high-resolution
 change times. Omit `--incremental` on shared or coarse-timestamp filesystems,
@@ -547,6 +558,10 @@ pin. Missing `replay` means no attributable remarks were observed. An
 up-to-date target, a binary package or an unfamiliar log format can all
 produce this result. Neither the counters nor log text affect cache decisions.
 
+`stats.build.replayed_inputs` counts Swift file statuses corrected after
+a fresh incremental Xcode build. Zero means the check made no changes.
+The field is absent when SwiftDepot skips the check.
+
 For projects with Git pins, `build --precompiled` adds
 `stats.build.precompiled` to the JSON report. Compare `environment` across
 apps to check whether their build settings match. A plan miss in one app
@@ -554,6 +569,8 @@ can still reuse libraries another app prepared. `published` lists newly
 built modules. `reused` includes `joined`, the hits found after taking
 a lock. `batches` lists the modules requested in each native dependency
 build, in order. An empty list means no dependency build ran.
+`coalesced` records whether SwiftDepot deferred a smaller first batch
+to try to combine it with the remaining work.
 `contended` lists the target locks SwiftDepot found busy. A lock can
 be free by the time independent work finishes, so `wait_ms` can still
 be zero. `linked` lists the libraries observed in the consumer's build

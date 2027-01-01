@@ -20,7 +20,7 @@ fn version(program: &str, flag: &str) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn system_launcher(name: &str) -> bool {
+pub(crate) fn system_launcher(name: &str) -> bool {
     let Some(path) = env::var_os("PATH") else {
         return false;
     };

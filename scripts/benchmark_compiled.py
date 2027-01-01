@@ -72,10 +72,15 @@ def compare(root, args):
     binary = args.binary.resolve()
     cache = root / "cache"
     source = client / "Sources/Client/main.swift"
+    helper = source.with_name("Value.swift")
+    helper.write_text("func value() -> Int { 0 }\n")
+    source.with_name("Unrelated.swift").write_text("func unrelated() -> Int { 0 }\n")
+    source.write_text("import Kit0\nprint(Kit0.value0 + value() + unrelated())\n")
+    untouched = None
     fingerprint = None
 
     def trial(mode, kind, n, expected, *settings, reuse=None, outputs=None):
-        nonlocal fingerprint
+        nonlocal fingerprint, untouched
         # Change both the scratch and DerivedData paths on every fresh build.
         folder = root / f"{mode}-{reuse if reuse is not None else n}"
         cmd = [binary, "--cache", cache, "--scratch", folder, "--incremental", "--json-stats"]
@@ -109,6 +114,19 @@ def compare(root, args):
                 or (kind != "prime" and (stats["native_resolution"] or stats["fetched_pins"]))):
             raise SystemExit(f"Unexpected graph or build state: {report}")
         derived = outputs or packages.with_suffix(".DerivedData")
+        repaired = stats["build"].get("replayed_inputs", 0)
+        if "replayed_inputs" in stats["build"] and (mode != "on" or outputs is not None or kind == "edit"):
+            raise SystemExit("Unexpected driver record correction")
+        if kind == "fresh" and mode == "on" and n == args.runs:
+            count = args.pins * args.files + 3
+            print(f"Corrected {repaired}/{count} replayed Swift inputs", flush=True)
+            if repaired == count:
+                (obj,) = derived.rglob("Unrelated.o")
+                untouched = (obj, obj.stat().st_mtime_ns)
+        if kind == "edit" and mode == "on" and untouched and expected == 1:
+            obj, timestamp = untouched
+            if obj.stat().st_mtime_ns != timestamp:
+                raise SystemExit("A body-only edit rebuilt an unrelated Swift file after full replay")
         product = derived / "Build/Products/Debug/Client"
         output = run([product], client, env)[1].splitlines()
         if kind in {"relocate", "probe"}:
@@ -142,9 +160,12 @@ def compare(root, args):
                 shutil.rmtree(root / f"{mode}-{n}")
     for mode, times in samples.items():
         print(f"fresh median cache={mode} {statistics.median(times):.3f}s", flush=True)
-    source.write_text("import Kit0\nprint(Kit0.value0 + 1)\n")
+    helper.write_text("func value() -> Int { 1 }\n")
     for mode in samples:
         trial(mode, "edit", args.runs, 1)
+    # A signature edit must invalidate the unedited caller as well.
+    helper.write_text("func value(result: Int = 2) -> Int { result }\n")
+    trial("on", "edit", args.runs, 2)
 
     # Outside the timing comparison, move the checkout and change a compiler
     # setting. A valid cache hit must preserve the new program's behavior.

@@ -46,7 +46,7 @@ Publish Leaf and Kit --> Verify Leaf and Kit
 Build app                Build app
 ```
 
-The second app waits only if it runs out of ready work. The third can
+The second app starts Extra before waiting for Leaf. The third can
 finish before the first two even start compiling their app code. If the
 first process exits early, the second checks for each published result
 and takes over any unfinished work.
@@ -63,6 +63,14 @@ ones together, then checks for newly available products. A producer
 releases its claims together to help waiting clients pick up all its
 libraries in one pass. When all eligible entries exist, the app skips
 compiling those libraries. Verifying and copying them still takes time.
+
+Opening another native build repeats package planning and SDK setup.
+If at least two keys are busy and a larger batch of unclaimed modules
+would remain, SwiftDepot can defer the smaller first batch. It releases
+all claims and retries as soon as one blocker clears. It makes that
+tradeoff at most once per build. A single blocker, equally sized batches
+or a larger ready batch all favor starting work immediately. The estimate
+only affects scheduling. Every library still needs its own verification.
 
 In a [simultaneous build](#what-waiting-costs) of two macOS apps, the
 first app needed 14 modules and the second needed 19. Five matched.
@@ -148,10 +156,14 @@ give the same key.
    tries each missing target's file lock without blocking. Under each
    lock it checks for a new publication. If a product needs a busy target,
    SwiftDepot releases that product's tentative locks. An earlier ready
-   product keeps its own claims.
+   product keeps its own claims unless the scheduler defers the batch.
 4. **Compile.** A temporary package requests the ready products. It uses
    the same lockfile, including branch and revision overrides. The native
    build system orders the targets and uses previously verified libraries.
+   SwiftDepot asks the temporary build to skip indexing. For Xcode it
+   also excludes Metal shader sources from that temporary build. The app
+   keeps its own indexing settings and compiles the shaders for its bundle.
+   Explicit caller settings take precedence.
 5. **Publish.** SwiftDepot checks the workspace and lockfile, uses Apple's
    `libtool` to package each relocatable object as a static archive, and
    adds the compiled Swift module. It hashes each slice and publishes its
@@ -231,6 +243,33 @@ the time the independent batch finishes. In that case it can appear in
 `joined` with zero `wait_ms`. Measure both apps through the last exit.
 Less waiting can coincide with more competition for CPU time or an
 additional launch of the native build tool.
+
+## The first edit after a cache hit
+
+There are two decisions here. The compiler cache answers whether it can
+restore an output today. The Swift driver records which files will need
+work next time. In affected releases, Xcode can restore every output but
+leave every file marked for another compile. A no-op build looks fast
+because it never asks the driver to compile. The first source edit exposes
+the extra work. See the [Swift Build fix](https://github.com/swiftlang/swift-build/commit/f0e3a1a9abd83561307abf2945f4c393eb9ccef5)
+and [Xcloom's account of the same behavior](https://github.com/xcloom/xcloom/blob/main/docs/worktree-cache.md#8-swift-incremental-state-after-cache-replayed-builds-default-on).
+
+With `--incremental` and Xcode compiler caching, SwiftDepot checks only
+arm64 Debug outputs in DerivedData it just created. After a successful
+build and workspace checks, it reads the Swift driver's private
+[`DDEP` build record](https://github.com/swiftlang/swift-driver/blob/main/Sources/SwiftDriver/IncrementalCompilation/ModuleDependencyGraph.swift)
+under the scratch lock. It recognizes Apple Swift 6.4 and format 1.6.
+Every input in a module of at least two files must have the same
+`needsNonCascadingBuild` status. The build times, source timestamps,
+output map, object files and dependency files must agree.
+
+If those checks pass, SwiftDepot marks just those inputs up to date.
+It replaces the record atomically, preserving the dependency graph and
+timestamps. The driver still chooses which callers a change invalidates.
+Mixed results, other formats, user-specified DerivedData and existing
+builds keep the native record. This workaround depends on a private
+format. Omit `--incremental` to disable it. Toolchains that already
+record successful replays need no correction.
 
 ## Failure and recovery
 

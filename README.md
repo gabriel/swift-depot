@@ -571,6 +571,9 @@ a lock. `batches` lists the modules requested in each native dependency
 build, in order. An empty list means no dependency build ran.
 `coalesced` records whether SwiftDepot deferred a smaller first batch
 to try to combine it with the remaining work.
+When present, `overlap_jobs` reports the Xcode job limit SwiftDepot
+applied to temporary dependencies while multiple library keys were
+busy. An explicit `-jobs` takes precedence. The app keeps its settings.
 `contended` lists the target locks SwiftDepot found busy. A lock can
 be free by the time independent work finishes, so `wait_ms` can still
 be zero. `linked` lists the libraries observed in the consumer's build

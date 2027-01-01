@@ -68,6 +68,8 @@ pub(super) struct Stats {
     joined: Vec<String>,
     contended: BTreeSet<String>,
     coalesced: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overlap_jobs: Option<usize>,
     batches: Vec<Vec<String>>,
     linked: Vec<String>,
     prepare_ms: u128,
@@ -245,7 +247,8 @@ impl Plan {
         stats.batches.push(names);
         let temp = tempfile::tempdir_in(self.packages.parent().unwrap())?;
         let start = Instant::now();
-        let products = self.compile(build, graph, receipt, checks, &batch.products, temp.path())?;
+        let (products, jobs) = self.compile(build, graph, receipt, checks, &batch, temp.path())?;
+        stats.overlap_jobs = jobs.or(stats.overlap_jobs);
         stats.dependency_build_ms += start.elapsed().as_millis();
         let start = Instant::now();
         // Release the claims together. Waiting clients can then collect a

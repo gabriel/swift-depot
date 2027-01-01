@@ -1,7 +1,7 @@
 //! Give the native tools a disposable library-only root. This avoids app
 //! scripts, linking an app, or changing the consumer's project to warm a pin.
-use super::super::Build;
-use super::{Plan, products::Product};
+use super::super::{Build, option};
+use super::{Plan, products::Product, schedule::Batch};
 use crate::{
     Receipt,
     swiftpm::{Graph, Input},
@@ -60,6 +60,16 @@ fn library_only(args: &mut Vec<OsString>, xcode: bool) {
     }
 }
 
+// A peer is already using the machine to build keys we need. Give that
+// work priority while we make progress on independent products. This only
+// changes Xcode's task scheduler, never the Swift driver's batch layout.
+fn overlap_jobs(extra: &[OsString], blockers: usize, cpus: usize) -> Option<usize> {
+    if blockers < 2 || cpus <= 2 || extra.iter().any(|arg| option(arg) == b"-jobs") {
+        return None;
+    }
+    Some((cpus / 3).max(2))
+}
+
 fn manifest(directory: &Path, graph: &Graph, products: &[&Product]) -> Result<()> {
     let mut packages = BTreeSet::new();
     let mut imports = BTreeSet::new();
@@ -110,11 +120,11 @@ impl Plan {
         graph: &Graph,
         receipt: &Receipt,
         checks: &Verification<'_>,
-        products: &[&Product],
+        batch: &Batch<'_>,
         temp: &Path,
-    ) -> Result<PathBuf> {
+    ) -> Result<(PathBuf, Option<usize>)> {
         let directory = temp.join("Libraries");
-        manifest(&directory, graph, products)?;
+        manifest(&directory, graph, &batch.products)?;
         // Never import a project-owned local package or binary into a
         // reusable library. Only pin-owned inputs can enter this workspace.
         let remote = Receipt {
@@ -133,7 +143,14 @@ impl Plan {
         let xcode = original.input.is_xcode();
         let mut extra = arguments(&original.input)?;
         library_only(&mut extra, xcode);
+        let mut jobs = None;
         if xcode {
+            if let Ok(cpus) = std::thread::available_parallelism()
+                && let Some(limit) = overlap_jobs(&extra, batch.blockers, cpus.get())
+            {
+                extra.extend(["-jobs".into(), limit.to_string().into()]);
+                jobs = Some(limit);
+            }
             if !extra.iter().any(|arg| arg == "-destination") {
                 extra.extend([
                     "-destination".into(),
@@ -192,13 +209,24 @@ impl Plan {
         );
         graph.unchanged()?;
         receipt.verify_workspace(graph, &self.packages, checks)?;
-        Ok(products)
+        Ok((products, jobs))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_competing_native_batches_get_a_default_job_limit() {
+        assert_eq!(overlap_jobs(&[], 0, 10), None);
+        assert_eq!(overlap_jobs(&[], 1, 10), None);
+        assert_eq!(overlap_jobs(&[], 2, 10), Some(3));
+        assert_eq!(overlap_jobs(&[], 5, 4), Some(2));
+        assert_eq!(overlap_jobs(&[], 5, 2), None);
+        assert_eq!(overlap_jobs(&["-jobs".into(), "8".into()], 2, 10), None);
+        assert_eq!(overlap_jobs(&["-jobs=1".into()], 2, 10), None);
+    }
 
     #[test]
     fn temporary_build_respects_explicit_index_and_source_settings() {

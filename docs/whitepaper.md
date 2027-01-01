@@ -72,6 +72,14 @@ tradeoff at most once per build. A single blocker, equally sized batches
 or a larger ready batch all favor starting work immediately. The estimate
 only affects scheduling. Every library still needs its own verification.
 
+When at least two keys are busy and an independent batch can start,
+the shared work is on both apps' critical paths. SwiftDepot gives it
+priority by limiting the overlapping Xcode dependency build to one
+third of the logical CPUs, rounded down with a minimum of two jobs.
+This is a scheduling heuristic. It leaves Swift's file grouping alone.
+An explicit `-jobs` wins. The limit never applies to machines with only
+one or two logical CPUs, SwiftPM, the app or a batch with no blockers.
+
 In a [simultaneous build](#what-waiting-costs) of two macOS apps, the
 first app needed 14 modules and the second needed 19. Five matched.
 The second app could build ten of its own modules while the first app

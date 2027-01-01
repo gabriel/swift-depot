@@ -14,6 +14,7 @@ pub(super) struct Target<'a> {
 pub(super) struct Batch<'a> {
     pub products: Vec<&'a Product>,
     pub claims: Vec<(Target<'a>, store::Lock)>,
+    pub blockers: usize,
 }
 
 pub(super) enum Next<'a> {
@@ -83,7 +84,11 @@ impl<'a> Queue<'a> {
                 .into_iter()
                 .map(|(name, lock)| (self.pending.remove(name).unwrap(), lock))
                 .collect();
-            return Ok(Next::Build(Batch { products, claims }));
+            return Ok(Next::Build(Batch {
+                products,
+                claims,
+                blockers: busy.len(),
+            }));
         }
         if self.pending.is_empty() {
             return Ok(Next::Done);
@@ -219,6 +224,7 @@ mod tests {
             panic!("expected ready work")
         };
         assert_eq!(names(&batch), ["A", "B", "Base"]);
+        assert_eq!(batch.blockers, 1);
         assert_eq!(
             batch
                 .products
@@ -244,6 +250,7 @@ mod tests {
             panic!("expected ready work")
         };
         assert_eq!(names(&batch), ["Kit", "Leaf"]);
+        assert_eq!(batch.blockers, 0);
         assert!(queue.pending.is_empty() && hits.is_empty());
         assert_eq!(stats.contended, BTreeSet::from(["Leaf".to_owned()]));
         Ok(())
@@ -280,6 +287,7 @@ mod tests {
             panic!("expected ready work after a wakeup")
         };
         assert_eq!(names(&batch), ["Extra"]);
+        assert_eq!(batch.blockers, 2);
         drop((batch, first, again));
         let Next::Build(batch) = queue.claim(&mut hits, &mut stats)? else {
             panic!("expected to reclaim both failed producers")

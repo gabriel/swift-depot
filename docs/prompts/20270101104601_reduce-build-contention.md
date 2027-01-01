@@ -23,3 +23,7 @@
 ## Follow-up prompt for GPT-6 Luna
 
 > Please use tests/restore/git.rs and its existing Fixture::new().xcode(...).env("GIT_TRACE2_EVENT", &trace) to exercise the real child CLI. Avoid adding fetch_with_trace, production-only trace plumbing or a second fixture. The production change can be just the new option with a comment. Include my latest prompt log edit in the commit.
+
+## Follow-up prompt for GPT-6 Luna
+
+> In GPT-6 Luna, monitor the updated PR #16 on codex/reduce-build-contention after the Xcode job-limit key fix. Verify the signed Xcode and SwiftPM second consumer reuses Kit and Leaf with a different job limit, check the rest of the Apple Silicon workflow, and report the final SHA and run URL. Diagnose and fix any failures, run focused tests and push the fix, then monitor again. Coordinate before editing measured code or running local tests. Keep all correctness checks intact. Do not change app checkouts or benchmark data, merge, release or delegate.

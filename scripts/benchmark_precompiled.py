@@ -170,6 +170,9 @@ def compare(root, binary, backend, clients, reader, env, release):
                 args += ["--arch", "arm64"]
             if alternate:
                 args += ["-Xswiftc", "-DALTERNATE"]
+        if label == "second":
+            # A smaller job budget must still reuse the first client's libraries.
+            args += ["-jobs" if xcode else "--jobs", "2"]
         start = time.perf_counter()
         log = log or root / f"{backend} {label}.log"
         with log.open("w") as stream:

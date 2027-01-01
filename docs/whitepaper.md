@@ -144,7 +144,9 @@ Use the effective setting when two spellings mean the same thing. For
 example, explicitly naming the developer directory that `xcode-select`
 already selects should give the same key as leaving `DEVELOPER_DIR` unset.
 Asking for arm64 explicitly and accepting the precompiled default also
-give the same key.
+give the same key. Each client can set its own Xcode `-jobs` or SwiftPM
+`--jobs` limit. SwiftDepot forwards those limits without including them
+in the library key.
 
 ## The build
 

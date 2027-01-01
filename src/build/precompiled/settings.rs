@@ -161,7 +161,9 @@ impl Settings {
                     });
                     continue;
                 }
-                (true, b"-packageCachePath" | b"-resultBundlePath")
+                // Native job limits affect scheduling, not the library inputs.
+                // Keep them on the actual commands while sharing the same key.
+                (true, b"-packageCachePath" | b"-resultBundlePath" | b"-jobs")
                 | (false, b"--product" | b"--target" | b"--cache-path" | b"--jobs" | b"-j") => {
                     if !value.contains('=') {
                         take()?;

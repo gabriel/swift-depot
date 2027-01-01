@@ -199,7 +199,8 @@ the checkout root.
 
 The key includes each target's repository, commit, imported package commits,
 toolchain, SDK, architecture, configuration and build flags. Unrelated pins,
-the app's name and scratch paths stay out of the library key. Use
+the app's name and scratch paths stay out of the library key. Clients with
+different Xcode `-jobs` or SwiftPM `--jobs` limits can share libraries. Use
 `SWIFTDEPOT_BUILD_ENV` to distinguish additional inputs such as a custom
 toolchain revision. Leave the flag off for packages that require physical
 source paths, untracked external inputs or nonstandard build settings.

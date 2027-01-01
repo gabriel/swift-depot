@@ -294,6 +294,12 @@ pub(super) fn compatible(checkout: &Path) -> Result<bool> {
 // A target with resources keeps its source directory and original resource
 // rules. Locate the evaluated source group even for a custom target path.
 fn layout(node: &Node<'_>) -> Option<Layout> {
+    if !matches!(
+        node.target["productTypeIdentifier"].as_str(),
+        Some("org.swift.product-type.library.static" | "com.apple.product-type.objfile")
+    ) {
+        return None;
+    }
     let phase = node.target["buildPhases"]
         .as_array()?
         .iter()
@@ -335,21 +341,38 @@ fn layout(node: &Node<'_>) -> Option<Layout> {
     Some(Layout::Resources(path.to_owned()))
 }
 
+fn project_pin<'a>(guid: &str, pins: &'a [Pin]) -> Option<&'a Pin> {
+    let id = guid.strip_prefix("PACKAGE:")?;
+    pins.iter()
+        .find(|pin| pin.identity == id || pin.location() == id)
+}
+
+fn product_name(target: &Value) -> Option<&str> {
+    let name = target["name"].as_str()?;
+    let guid = target["guid"].as_str()?;
+    // Xcode 26 emits the product name without SwiftPM's -product suffix.
+    // Match its complete GUID first so a real product ending in -product
+    // keeps that suffix.
+    if guid.strip_prefix("PACKAGE-PRODUCT:") == Some(name) {
+        Some(name)
+    } else {
+        name.strip_suffix("-product")
+    }
+}
+
 pub(super) fn discover(build: &Build, packages: &Path, pins: &[Pin], temp: &Path) -> Result<Jobs> {
     let pif = BuildGraph::read(build, packages, temp)?;
     let mut graph = HashMap::new();
     let mut eligible = BTreeSet::new();
     let mut visited = BTreeSet::new();
     for project in &pif.projects {
-        let Some(id) = project["guid"]
+        let Some(pin) = project["guid"]
             .as_str()
-            .and_then(|id| id.strip_prefix("PACKAGE:"))
+            .and_then(|id| project_pin(id, pins))
         else {
             continue;
         };
-        let Some(pin) = pins.iter().find(|p| p.identity == id) else {
-            continue;
-        };
+        let id = pin.identity.as_str();
         let checkout = packages.join("checkouts").join(pin.name());
         let dir = Path::new(
             project["projectDirectory"]
@@ -406,10 +429,7 @@ pub(super) fn discover(build: &Build, packages: &Path, pins: &[Pin], temp: &Path
         if let Some(node) = graph.get(id)
             && node.target["type"] == "packageProduct"
         {
-            let Some(name) = node.target["name"]
-                .as_str()
-                .and_then(|n| n.strip_suffix("-product"))
-            else {
+            let Some(name) = product_name(node.target) else {
                 continue;
             };
             let mut modules = BTreeSet::new();
@@ -427,13 +447,11 @@ pub(super) fn discover(build: &Build, packages: &Path, pins: &[Pin], temp: &Path
                 if !eligible.contains(dep.pin.identity.as_str())
                     || !module_name(module)
                     || dep.target["name"] != module
-                    || dep.target["productTypeIdentifier"]
-                        != "org.swift.product-type.library.static"
                 {
                     continue;
                 }
-                if let Some(inputs) = dependencies(&graph, guid)
-                    && let Some(layout) = layout(dep)
+                if let Some(layout) = layout(dep)
+                    && let Some(inputs) = dependencies(&graph, guid)
                 {
                     modules.insert(module.to_owned());
                     recipes.entry(module).or_insert(Recipe {
@@ -474,6 +492,23 @@ fn edges(target: &Value) -> impl Iterator<Item = &str> {
 mod tests {
     use super::*;
 
+    fn fixture_node(product_type: &str, file_type: &str) -> Result<(Pin, Value, Value)> {
+        let pin = crate::pins::parse(
+            br#"{"version":3,"pins":[{"identity":"kit","kind":"remoteSourceControl","location":"https://example.invalid/kit.git","state":{"revision":"0123456789012345678901234567890123456789"}}]}"#,
+        )?
+        .remove(0);
+        let target = serde_json::json!({
+            "guid": "PACKAGE-TARGET:Kit", "name": "Kit",
+            "productTypeIdentifier": product_type,
+            "dependencies": [],
+            "buildPhases": [{"type":"com.apple.buildphase.sources",
+                "buildFiles":[{"fileReference":"swift-file"}]}]
+        });
+        let project = serde_json::json!({"groupTree":{"children":[{"type":"group",
+            "path":"Sources/Kit", "children":[{"guid":"swift-file", "fileType":file_type}]}]}});
+        Ok((pin, target, project))
+    }
+
     #[test]
     fn unfinished_index_requests_do_not_supply_partial_roots() -> Result<()> {
         let complete = br#"{"configuredTargets":[{"guid":"A"},{"guid":"B"}]}"#;
@@ -481,6 +516,71 @@ mod tests {
         assert!(configured_targets(b"")?.is_empty());
         assert!(configured_targets(&complete[..complete.len() - 1])?.is_empty());
         assert!(configured_targets(b"{!}").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn package_projects_match_exact_identity_or_location() -> Result<()> {
+        let pin = crate::pins::parse(
+            br#"{"version":3,"pins":[{"identity":"kit","kind":"remoteSourceControl","location":"https://example.invalid/kit.git","state":{"revision":"0123456789012345678901234567890123456789"}}]}"#,
+        )?
+        .remove(0);
+        assert_eq!(
+            project_pin("PACKAGE:kit", std::slice::from_ref(&pin))
+                .unwrap()
+                .identity,
+            "kit"
+        );
+        assert_eq!(
+            project_pin("PACKAGE:https://example.invalid/kit.git", &[pin])
+                .unwrap()
+                .identity,
+            "kit"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn product_names_support_swiftpm_and_xcode_26_guids() {
+        let modern = serde_json::json!({
+            "guid":"PACKAGE-PRODUCT:revision-kit_Kit.Kit", "name":"Kit-product"
+        });
+        assert_eq!(product_name(&modern), Some("Kit"));
+        let legacy = serde_json::json!({"guid":"PACKAGE-PRODUCT:Kit", "name":"Kit"});
+        assert_eq!(product_name(&legacy), Some("Kit"));
+        let suffixed =
+            serde_json::json!({"guid":"PACKAGE-PRODUCT:Photo-product", "name":"Photo-product"});
+        assert_eq!(product_name(&suffixed), Some("Photo-product"));
+    }
+
+    #[test]
+    fn legacy_object_files_require_swift_sources_and_dynamic_targets_are_rejected() -> Result<()> {
+        let (swift_pin, swift_objfile, swift_project) =
+            fixture_node("com.apple.product-type.objfile", "sourcecode.swift")?;
+        let node = Node {
+            pin: &swift_pin,
+            target: &swift_objfile,
+            project: &swift_project,
+        };
+        assert!(layout(&node).is_some());
+
+        let (_, c_objfile, c_project) =
+            fixture_node("com.apple.product-type.objfile", "sourcecode.c.c")?;
+        let c_node = Node {
+            pin: node.pin,
+            target: &c_objfile,
+            project: &c_project,
+        };
+        assert!(layout(&c_node).is_none());
+
+        let (_, dynamic, dynamic_project) =
+            fixture_node("com.apple.product-type.framework", "sourcecode.swift")?;
+        let dynamic_node = Node {
+            pin: node.pin,
+            target: &dynamic,
+            project: &dynamic_project,
+        };
+        assert!(layout(&dynamic_node).is_none());
         Ok(())
     }
 

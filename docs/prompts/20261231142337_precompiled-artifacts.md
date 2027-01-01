@@ -57,3 +57,11 @@ The temporary benchmark directory is abbreviated as `$WORK`.
 ## Follow-up prompt for GPT-6 Luna
 
 > The log is ready. Commit and push now, including the prompt file, then continue monitoring and investigating. For later pushes include my pending prompt edits without waiting for separate confirmation.
+
+## Follow-up prompt for GPT-6 Luna
+
+> The CI graph in run 43 shows Xcode 26 uses PACKAGE:<exact URL>, PACKAGE-PRODUCT:Kit with the unsuffixed product name Kit, and com.apple.product-type.objfile. Please implement the narrow compatibility fix using exact pin.location() or identity, keep the checkout directory validation and use pin.identity for visited/eligible, check the exact legacy product GUID before stripping -product (including a product literally ending in -product), and accept the legacy object file only for otherwise eligible Swift targets. Cover both graph formats and rejection of dynamic targets in focused tests. Remove the temporary diagnostic once fixed, keep the useful CI check order, include this logged prompt, commit and push, then monitor all checks. You can do focused Rust checks, no local Xcode builds. No need for more confirmation on this fix.
+
+## Follow-up prompt for GPT-6 Luna
+
+> One small simplification in the draft fix. Please put the accepted product-type match at the start of layout() (or return Option<Layout> from a helper) so every Swift target is checked once, including objfile, and avoid formatting the legacy product GUID by using guid.strip_prefix("PACKAGE-PRODUCT:") == Some(name). Keep all tests and continue to push and monitor.

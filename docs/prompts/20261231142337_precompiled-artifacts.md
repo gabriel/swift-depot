@@ -27,3 +27,15 @@
 ## Follow-up prompt for GPT-6 Luna
 
 > Proceed with a bounded stderr diagnostic, a focused Rust test and push to CI. Note the fixture uses `build --precompiled package . --scheme First`, so BuildGraph::read uses `swift package ... --force-resolved-versions dump-pif`, not xcodebuild. CI's chosen Xcode is 26.6 (17F113) Swift 6.3.3. Please include docs/prompts/20261231142337_precompiled-artifacts.md in your commit, which I am updating now, then re-monitor and fix failures as needed. Keep native Xcode builds on the runner while the local study runs.
+
+## Follow-up prompt for GPT-6 Luna
+
+> The prompt is already in the log. Please include that modification with your fix. CI showed `PIF generation is not applicable to the native build system.` Please explicitly request `--build-system swiftbuild` on both the SwiftPM dump-pif command and the SwiftPM build when using a precompiled view, covering producer and consumer. Leave non-precompiled and source fallback builds unchanged. Add focused coverage, push with the updated prompt log, and keep monitoring. Please report whether Swift 6.3 needs further compatibility work.
+
+## Follow-up prompt for GPT-6 Luna
+
+> I see the new error, PIF generation is not applicable to the native build system. Please explicitly request --build-system swiftbuild on both the SwiftPM dump-pif command and the SwiftPM build when using a precompiled view, covering producer and consumer. Leave non-precompiled and source fallback builds unchanged. Add focused coverage, push with the updated prompt log, and keep monitoring. Please let me know if 6.3 needs further compatibility work.
+
+## Follow-up prompt for GPT-6 Luna
+
+> The prompt is already in the log. Please include that modification with your fix.

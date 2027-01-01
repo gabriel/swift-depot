@@ -85,12 +85,7 @@ impl BuildGraph {
             ..
         } = &build.input
         {
-            let mut cmd = Command::new("swift");
-            cmd.args(["package", "--package-path"])
-                .arg(directory)
-                .arg("--scratch-path")
-                .arg(packages)
-                .args(["--force-resolved-versions", "dump-pif"]);
+            let cmd = package_pif_command(directory, packages);
             let pif: Vec<Value> = capture(cmd)?;
             for mut item in pif {
                 let data = item["contents"].take();
@@ -147,6 +142,16 @@ impl BuildGraph {
             _ => (),
         }
     }
+}
+
+fn package_pif_command(directory: &Path, packages: &Path) -> Command {
+    let mut cmd = Command::new("swift");
+    cmd.args(["package", "--build-system", "swiftbuild", "--package-path"])
+        .arg(directory)
+        .arg("--scratch-path")
+        .arg(packages)
+        .args(["--force-resolved-versions", "dump-pif"]);
+    cmd
 }
 
 pub(super) fn capture<T: serde::de::DeserializeOwned>(mut cmd: Command) -> Result<T> {
@@ -478,6 +483,20 @@ mod tests {
         let error = capture::<Value>(command).unwrap_err().to_string();
         assert!(error.contains("native package planning failed (exit status: 7)"));
         assert!(error.contains("planner detail"));
+    }
+
+    #[test]
+    fn package_pif_explicitly_selects_swiftbuild() {
+        let command = package_pif_command(Path::new("package"), Path::new("scratch"));
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--build-system", "swiftbuild"])
+        );
+        assert_eq!(args.last().map(String::as_str), Some("dump-pif"));
     }
 
     #[test]

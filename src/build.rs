@@ -182,12 +182,7 @@ impl Build {
             let Input::Package { directory, .. } = &self.input else {
                 unreachable!()
             };
-            let mut cmd = Command::new("swift");
-            cmd.args(["build", "--package-path"])
-                .arg(directory)
-                .arg("--scratch-path")
-                .arg(workspace)
-                .arg("--force-resolved-versions");
+            let mut cmd = swiftpm_build_command(directory, workspace, view.is_some());
             if let Some(path) = &compiler_cache {
                 _dsymutil = compiler::swiftpm(
                     &mut cmd,
@@ -224,5 +219,41 @@ impl Build {
             compiler_cache,
             dependencies,
         })
+    }
+}
+
+fn swiftpm_build_command(directory: &Path, workspace: &Path, precompiled_view: bool) -> Command {
+    let mut cmd = Command::new("swift");
+    cmd.args(["build", "--package-path"])
+        .arg(directory)
+        .arg("--scratch-path")
+        .arg(workspace)
+        .arg("--force-resolved-versions");
+    if precompiled_view {
+        cmd.args(["--build-system", "swiftbuild"]);
+    }
+    cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swiftpm_build_selects_swiftbuild_only_for_precompiled_views() {
+        let normal = swiftpm_build_command(Path::new("package"), Path::new("scratch"), false)
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let precompiled = swiftpm_build_command(Path::new("package"), Path::new("scratch"), true)
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(!normal.iter().any(|arg| arg == "--build-system"));
+        assert!(
+            precompiled
+                .windows(2)
+                .any(|pair| pair == ["--build-system", "swiftbuild"])
+        );
     }
 }

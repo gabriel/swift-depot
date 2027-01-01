@@ -175,6 +175,15 @@ def compare(root, binary, backend, clients, env, release):
             if not list((products / "include" / f"{module}.swiftmodule").glob("*.swiftmodule")):
                 raise SystemExit(f"No precompiled module for {module}")
         actual = subprocess.check_output([products / name], cwd=project, env=env, text=True).splitlines()
+        if release:
+            architecture = subprocess.run(
+                ["xcrun", "lipo", "-verify_arch", "arm64", products / name],
+                cwd=project, env=env, capture_output=True, text=True,
+            )
+            if architecture.returncode:
+                raise SystemExit(
+                    f"Expected an arm64 Release consumer: {architecture.stderr[-1200:]}"
+                )
         expected = f"{name} {'alternate' if alternate else 'normal'} {value} 42"
         if actual[0] != expected or (project != first and actual[-1] != "from the bundle"):
             raise SystemExit(f"Wrong output from {label}: {actual}")

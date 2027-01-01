@@ -175,6 +175,9 @@ impl Build {
             }
             if view.is_some() {
                 cmd.arg(r#"SWIFT_INCLUDE_PATHS=$(inherited) "$(BUILT_PRODUCTS_DIR)/include""#);
+                if let Some(arch) = xcode_precompiled_arch(extra) {
+                    cmd.arg(arch);
+                }
             }
             cmd.args(extra).arg("build");
             cmd
@@ -230,9 +233,16 @@ fn swiftpm_build_command(directory: &Path, workspace: &Path, precompiled_view: b
         .arg(workspace)
         .arg("--force-resolved-versions");
     if precompiled_view {
-        cmd.args(["--build-system", "swiftbuild"]);
+        cmd.args(["--build-system", "swiftbuild", "--arch", "arm64"]);
     }
     cmd
+}
+
+fn xcode_precompiled_arch(extra: &[std::ffi::OsString]) -> Option<&'static str> {
+    (!extra
+        .iter()
+        .any(|arg| arg.as_encoded_bytes().starts_with(b"ARCHS=")))
+    .then_some("ARCHS=arm64")
 }
 
 #[cfg(test)]
@@ -240,7 +250,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn swiftpm_build_selects_swiftbuild_only_for_precompiled_views() {
+    fn swiftpm_build_selects_swiftbuild_and_arm64_only_for_precompiled_views() {
         let normal = swiftpm_build_command(Path::new("package"), Path::new("scratch"), false)
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -255,5 +265,17 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--build-system", "swiftbuild"])
         );
+        assert!(
+            precompiled
+                .windows(2)
+                .any(|pair| pair == ["--arch", "arm64"])
+        );
+        assert!(!normal.iter().any(|arg| arg == "--arch"));
+    }
+
+    #[test]
+    fn xcode_precompiled_arch_preserves_explicit_architectures() {
+        assert_eq!(xcode_precompiled_arch(&[]), Some("ARCHS=arm64"));
+        assert_eq!(xcode_precompiled_arch(&["ARCHS=arm64".into()]), None);
     }
 }

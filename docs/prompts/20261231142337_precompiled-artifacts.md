@@ -65,3 +65,7 @@ The temporary benchmark directory is abbreviated as `$WORK`.
 ## Follow-up prompt for GPT-6 Luna
 
 > One small simplification in the draft fix. Please put the accepted product-type match at the start of layout() (or return Option<Layout> from a helper) so every Swift target is checked once, including objfile, and avoid formatting the legacy product GUID by using guid.strip_prefix("PACKAGE-PRODUCT:") == Some(name). Keep all tests and continue to push and monitor.
+
+## Follow-up prompt for GPT-6 Luna
+
+> I confirmed the x86_64 Release consumer in the Xcode 26 logs and local Swift 6.4.4 accepts --arch arm64. Constrain both SwiftPM library and consumer builds with a precompiled view to arm64, leaving ordinary and fallback builds unchanged. Apply the same assumption to Xcode precompiled views if the caller hasn't provided ARCHS. Preserve fallback on other architecture requests. Add focused command tests and verify the actual Release consumer executable is arm64 with lipo in the fixture. Keep both signed checks. Include this prompt file and push the fix when ready, then monitor all checks. Avoid local Xcode builds until I finish the current series.

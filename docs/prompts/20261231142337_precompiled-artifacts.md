@@ -41,3 +41,19 @@ The temporary benchmark directory is abbreviated as `$WORK`.
 ## Follow-up prompt for GPT-6 Luna
 
 > In GPT-6 Luna, monitor the latest head of gabriel/swift-depot PR #14 after the runtime-linking and Xcode index fixes. Verify all Apple Silicon checks including the signed archive and runtime-only Xcode project. If CI fails, diagnose and fix it on codex/precompiled-artifacts, run focused tests, commit, push and monitor again. Coordinate before running local builds or changing measured code since the five-app series is running. Report the final head, workflow link and result. Do not merge, release, delegate or modify app checkouts.
+
+## Follow-up prompt for GPT-6 Luna
+
+> I confirmed the empty Xcode 26 project selection in run 42. Please get real graph evidence from the runner before relying on a guess. You may reorder the precompiled fixture before the slower integration tests and run a small, bounded diagnostic from the synthetic project only on failure. Compare Xcode 26 project and package PIF roots, product IDs, target types, file types and edges as needed. Keep the real assertion, including the runtime class lookup. You can run cargo fmt and low-overhead targeted tests if needed, but no Apple builds locally yet. Before any push please tell me exactly what you propose to change so we can log it and plan the benchmark rerun. I am adding this prompt to the log.
+
+## Follow-up prompt for GPT-6 Luna
+
+> Proceed with the bounded synthetic-only diagnostic and run the precompiled fixture earlier as proposed. Include app framework build-phase targetReference values in case the client lacks a conventional dependency edge. Please include the prompt log in the commit and push, then monitor the new run. If useful, remove one-off instrumentation in the fix. Do not weaken the reuse or runtime assertions. No changes to the ongoing benchmark jobs.
+
+## Follow-up prompt for GPT-6 Luna
+
+> For the project index diagnostic please pass Path(json.loads(result.stdout)["packages_path"]) as the packages directory. The parent root / "project" lacks the native workspace-state.json. I am maintaining the prompt log for our delegated prompts. Please do not add more entries for my messages or edit it. I'll deduplicate the log now. Please include it with this change if it is not committed yet.
+
+## Follow-up prompt for GPT-6 Luna
+
+> The log is ready. Commit and push now, including the prompt file, then continue monitoring and investigating. For later pushes include my pending prompt edits without waiting for separate confirmation.

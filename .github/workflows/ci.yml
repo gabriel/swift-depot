@@ -38,6 +38,12 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: scripts/package.sh
+      - name: Share precompiled libraries across consumers and runtime-only projects
+        run: |
+          stage="$(mktemp -d)"
+          tar -xzf target/dist/*.tar.gz -C "$stage" swiftdepot
+          python3 -B scripts/benchmark_precompiled.py --binary "$stage/swiftdepot"
+          python3 -B scripts/benchmark_precompiled.py --binary "$stage/swiftdepot" --release-smoke
       - name: Restore locked packages and build a binary workspace with the archived CLI
         run: |
           stage="$(mktemp -d)"
@@ -57,12 +63,6 @@ jobs:
             xcodebuild -version
             python3 tests/xcframework.py "$stage/swiftdepot"
           done < "$RUNNER_TEMP/xcodes"
-      - name: Share precompiled libraries across concurrent consumers
-        run: |
-          stage="$(mktemp -d)"
-          tar -xzf target/dist/*.tar.gz -C "$stage" swiftdepot
-          python3 -B scripts/benchmark_precompiled.py --binary "$stage/swiftdepot"
-          python3 -B scripts/benchmark_precompiled.py --binary "$stage/swiftdepot" --release-smoke
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: swiftdepot-macos-arm64

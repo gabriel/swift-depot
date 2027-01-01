@@ -425,6 +425,33 @@ fn precompiled_preserves_native_builds_for_unsupported_configurations() {
 }
 
 #[test]
+fn precompiled_keeps_requested_intel_and_universal_builds_on_the_source_path() {
+    let fixture = Fixture::new();
+    for arch in ["ARCHS=x86_64", "ARCHS=arm64 x86_64"] {
+        let result = report(fixture.build("scratch", &["--precompiled"]).args([
+            "--",
+            "-configuration",
+            "Release",
+            "-destination",
+            "generic/platform=macOS",
+            arch,
+        ]));
+        let stats = &result["stats"]["build"]["precompiled"];
+        assert_eq!(stats["fallback"], "source");
+        assert_eq!(stats["workspace_path"], result["packages_path"]);
+        let calls = fixture.builds();
+        let settings = calls
+            .last()
+            .unwrap()
+            .iter()
+            .filter(|arg| arg.starts_with("ARCHS="))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(settings, [arch]);
+    }
+}
+
+#[test]
 fn precompiled_rejects_unsafe_scratch_and_conflicting_engines() {
     let fixture = Fixture::new();
     fail(

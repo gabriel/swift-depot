@@ -32,7 +32,11 @@ use of Kit is a class lookup by name. Without a reference that pulls the
 object from its static library, the app built successfully but the lookup
 failed. The fixture runs the executable and requires the class to be
 present. The shorter Release check disables SwiftDepot's compiler cache
-and also exercises SwiftPM's default product selection.
+and exercises SwiftPM's default product selection. It checks the resulting
+executables with `lipo`. Xcode 26 can request both Mac architectures by
+default in Release. The precompiled path selects arm64 for both phases.
+The replay also checks that an explicit arm64 request and an implicit one
+share the same libraries.
 
 The concurrency check takes an OS lock in a separate process, removes the
 libraries and starts two clients. Both must reach the lock before that

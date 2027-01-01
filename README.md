@@ -201,9 +201,12 @@ the app's name and scratch paths stay out of the library key. Use
 toolchain revision. Leave the flag off for packages that require physical
 source paths, untracked external inputs or nonstandard build settings.
 
-This opt-in path targets arm64 Swift libraries on macOS and iOS with
-Swift Build. Device and simulator use separate artifacts. Local packages,
-C targets, plugins and unsupported manifests stay with the native build.
+This opt-in path builds **arm64 only** on macOS and iOS with Swift Build.
+SwiftDepot selects arm64 for the libraries and consumer, including Release.
+An explicit `ARCHS=arm64` or SwiftPM `--arch arm64` selects the same cache
+entries. Use the ordinary build for universal binaries. Device and
+simulator use separate artifacts. Local packages, C targets, plugins and
+unsupported manifests stay with the native build.
 The first fill adds work. Measure a fresh worktree and a no-op build before
 adopting it for your workflow. See the [whitepaper](docs/whitepaper.md)
 for assumptions, failure handling and measurements. To read it offline

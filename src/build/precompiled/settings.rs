@@ -193,7 +193,19 @@ impl Settings {
                 (true, b"SDKROOT") => {
                     select(Platform::from_sdk(value.trim_start_matches("SDKROOT="))?)?
                 }
-                (true, b"ARCHS") => ensure!(value == "ARCHS=arm64", "expected arm64"),
+                // Both precompiled commands request the same architecture
+                // by default. The target triple already identifies this slice.
+                (true, b"ARCHS") => {
+                    ensure!(value == "ARCHS=arm64", "expected arm64");
+                    continue;
+                }
+                (false, b"--arch") => {
+                    let arch = value
+                        .split_once('=')
+                        .map_or_else(&mut take, |(_, v)| Ok(v))?;
+                    ensure!(arch == "arm64", "expected arm64");
+                    continue;
+                }
                 (
                     true,
                     b"-xcconfig"
@@ -213,7 +225,6 @@ impl Settings {
                     | b"--triple"
                     | b"--swift-sdk"
                     | b"--sdk"
-                    | b"--arch"
                     | b"--traits"
                     | b"--enable-all-traits"
                     | b"--disable-default-traits",
@@ -260,7 +271,7 @@ impl Settings {
             "SDK build unavailable"
         );
         let mut fields: Vec<&[u8]> = vec![
-            b"swiftdepot-dependency-build-v2",
+            b"swiftdepot-dependency-build-v3",
             &graph.toolchain,
             &other_version,
             &sdk_build.stdout,

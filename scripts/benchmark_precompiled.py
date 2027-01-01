@@ -76,8 +76,8 @@ def project_consumer(root, binary, first, env, release):
         'import Foundation\nprint(NSClassFromString("SwiftDepotFixtureRegistration") != nil)\n'
     )
 
-    # In Debug let the project choose its default configuration. Changing the output
-    # directory or naming the selected Xcode explicitly should still hit.
+    # Use an explicit arm64 setting in only one of the two clients.
+    # The output directory and spelling of the selected Xcode can differ too.
     developer = subprocess.check_output(["xcode-select", "-p"], env=env, text=True).strip()
     env = dict(env, DEVELOPER_DIR=developer)
     derived = root / "New private outputs"
@@ -86,22 +86,17 @@ def project_consumer(root, binary, first, env, release):
     if release:
         args.append("--no-compiler-cache")
     args += ["xcode", project, "--scheme", "Client", "--", "-derivedDataPath", derived]
-    if release:
-        args += ["-configuration", "Release", "ARCHS=arm64"]
+    args += ["-configuration", "Release"] if release else ["ARCHS=arm64"]
     args += ["-destination", "platform=macOS,arch=arm64", "CODE_SIGNING_ALLOWED=NO"]
     result = subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, timeout=300)
     if result.returncode:
         raise SystemExit(f"Project build failed\n{result.stderr[-2400:]}")
-    report = json.loads(result.stdout)
-    packages = Path(report["packages_path"])
-    stats = report["stats"]["build"]["precompiled"]
+    stats = json.loads(result.stdout)["stats"]["build"]["precompiled"]
     expected = ["Kit", "Leaf"]
     if (stats["linked"] != expected or stats["reused"] != expected or stats["published"]
             or stats.get("fallback") or lock.read_bytes() != original):
         notes = [s for s in result.stderr.splitlines() if s.startswith("swiftdepot:")]
-        raise SystemExit(
-            f"Project did not reuse the package libraries: {stats}\n{notes}"
-        )
+        raise SystemExit(f"Project did not reuse the package libraries: {stats}\n{notes}")
     client = derived / "Build/Products" / ("Release" if release else "Debug") / "Client"
     if subprocess.check_output([client], text=True, cwd=root, env=env).strip() != "true":
         raise SystemExit("A runtime-only dependency was dropped by the linker")
@@ -134,6 +129,8 @@ def compare(root, binary, backend, clients, env, release):
                 args += ["SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG ALTERNATE"]
         else:
             args += ["--", "-c", "release"] if release else ["--", "--product", name]
+            if project == second:
+                args += ["--arch", "arm64"]
             if alternate:
                 args += ["-Xswiftc", "-DALTERNATE"]
         start = time.perf_counter()
@@ -176,14 +173,10 @@ def compare(root, binary, backend, clients, env, release):
                 raise SystemExit(f"No precompiled module for {module}")
         actual = subprocess.check_output([products / name], cwd=project, env=env, text=True).splitlines()
         if release:
-            architecture = subprocess.run(
-                ["xcrun", "lipo", "-verify_arch", "arm64", products / name],
-                cwd=project, env=env, capture_output=True, text=True,
-            )
-            if architecture.returncode:
-                raise SystemExit(
-                    f"Expected an arm64 Release consumer: {architecture.stderr[-1200:]}"
-                )
+            archs = subprocess.check_output(["xcrun", "lipo", "-archs", products / name],
+                                           cwd=project, env=env, text=True).split()
+            if archs != ["arm64"]:
+                raise SystemExit(f"Expected an arm64 Release consumer, got {archs}")
         expected = f"{name} {'alternate' if alternate else 'normal'} {value} 42"
         if actual[0] != expected or (project != first and actual[-1] != "from the bundle"):
             raise SystemExit(f"Wrong output from {label}: {actual}")

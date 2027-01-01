@@ -69,3 +69,11 @@ The temporary benchmark directory is abbreviated as `$WORK`.
 ## Follow-up prompt for GPT-6 Luna
 
 > I confirmed the x86_64 Release consumer in the Xcode 26 logs and local Swift 6.4.4 accepts --arch arm64. Constrain both SwiftPM library and consumer builds with a precompiled view to arm64, leaving ordinary and fallback builds unchanged. Apply the same assumption to Xcode precompiled views if the caller hasn't provided ARCHS. Preserve fallback on other architecture requests. Add focused command tests and verify the actual Release consumer executable is arm64 with lipo in the fixture. Keep both signed checks. Include this prompt file and push the fix when ready, then monitor all checks. Avoid local Xcode builds until I finish the current series.
+
+## Follow-up prompt for GPT-6 Luna
+
+> Please keep monitoring the pushed arm64 fix in run 45. I’m making a small follow-up to normalize explicitly requested arm64 with the implicit precompiled target, test reuse between the two and tidy the project fixture. If this run fails, report the failure and coordinate before editing overlapping code. Do not run additional local builds while the app study is in progress.
+
+## Follow-up prompt for GPT-6 Luna
+
+> In GPT-6 Luna, monitor the latest pushed head of gabriel/swift-depot PR #14 including the normalized arm64 settings. Verify the packaged CLI, Xcode 26 project, SwiftPM Release consumer and full Apple Silicon checks. Keep the tests meaningful. If a check fails, diagnose it, coordinate before changing measured Rust code, run focused tests, commit and push the fix and keep monitoring the new head. The five-app timings are running, so avoid local Apple builds. Report the final head, workflow URL and results. Do not merge, release, delegate or change app checkouts.

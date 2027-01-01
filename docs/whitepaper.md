@@ -70,6 +70,8 @@ a substitute for verifying the selected artifact.
 Use the effective setting when two spellings mean the same thing. For
 example, explicitly naming the developer directory that `xcode-select`
 already selects should give the same key as leaving `DEVELOPER_DIR` unset.
+Asking for arm64 explicitly and accepting the precompiled default also
+give the same key.
 
 ## The build
 
@@ -121,7 +123,9 @@ build. There is no dynamic framework to embed.
   the bytes and their record controls the result. Keep untrusted builds
   in separate caches.
 - Use an Apple Silicon Mac and standard Swift Build settings. This path
-  handles static Swift targets for macOS, iOS Simulator and iOS device.
+  selects arm64 for both the library and the app, including Release
+  builds. An explicit Intel or universal request takes the source path.
+  Supported destinations are macOS, iOS Simulator and iOS device.
   The two iOS destinations use different slices. The timings cover macOS and iOS
   Simulator. A separate unsigned device build checks slice isolation.
 - Assume a remote dependency's code and options follow its pinned inputs.

@@ -8,7 +8,7 @@ use crate::swiftpm::{Input, run_native};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::Serialize;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -185,7 +185,7 @@ impl Build {
             let Input::Package { directory, .. } = &self.input else {
                 unreachable!()
             };
-            let mut cmd = swiftpm_build_command(directory, workspace, view.is_some());
+            let mut cmd = swiftpm_build_command(directory, workspace, view.map(|_| extra));
             if let Some(path) = &compiler_cache {
                 _dsymutil = compiler::swiftpm(
                     &mut cmd,
@@ -225,20 +225,30 @@ impl Build {
     }
 }
 
-fn swiftpm_build_command(directory: &Path, workspace: &Path, precompiled_view: bool) -> Command {
+fn swiftpm_build_command(
+    directory: &Path,
+    workspace: &Path,
+    precompiled_args: Option<&[OsString]>,
+) -> Command {
     let mut cmd = Command::new("swift");
     cmd.args(["build", "--package-path"])
         .arg(directory)
         .arg("--scratch-path")
         .arg(workspace)
         .arg("--force-resolved-versions");
-    if precompiled_view {
-        cmd.args(["--build-system", "swiftbuild", "--arch", "arm64"]);
+    if let Some(extra) = precompiled_args {
+        cmd.args(["--build-system", "swiftbuild"]);
+        // Swift Build can request both Mac architectures in Release. The
+        // precompiled view contains only the arm64 slice. Do not append
+        // another architecture when the caller already asked for arm64.
+        if !extra.iter().any(|arg| option(arg) == b"--arch") {
+            cmd.args(["--arch", "arm64"]);
+        }
     }
     cmd
 }
 
-fn xcode_precompiled_arch(extra: &[std::ffi::OsString]) -> Option<&'static str> {
+fn xcode_precompiled_arch(extra: &[OsString]) -> Option<&'static str> {
     (!extra
         .iter()
         .any(|arg| arg.as_encoded_bytes().starts_with(b"ARCHS=")))
@@ -251,14 +261,15 @@ mod tests {
 
     #[test]
     fn swiftpm_build_selects_swiftbuild_and_arm64_only_for_precompiled_views() {
-        let normal = swiftpm_build_command(Path::new("package"), Path::new("scratch"), false)
+        let normal = swiftpm_build_command(Path::new("package"), Path::new("scratch"), None)
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        let precompiled = swiftpm_build_command(Path::new("package"), Path::new("scratch"), true)
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
+        let precompiled =
+            swiftpm_build_command(Path::new("package"), Path::new("scratch"), Some(&[]))
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
         assert!(!normal.iter().any(|arg| arg == "--build-system"));
         assert!(
             precompiled
@@ -271,6 +282,15 @@ mod tests {
                 .any(|pair| pair == ["--arch", "arm64"])
         );
         assert!(!normal.iter().any(|arg| arg == "--arch"));
+        for args in [
+            vec!["--arch".into(), "arm64".into()],
+            vec!["--arch=arm64".into()],
+        ] {
+            let mut cmd =
+                swiftpm_build_command(Path::new("package"), Path::new("scratch"), Some(&args));
+            cmd.args(&args);
+            assert_eq!(cmd.get_args().filter(|a| option(a) == b"--arch").count(), 1);
+        }
     }
 
     #[test]

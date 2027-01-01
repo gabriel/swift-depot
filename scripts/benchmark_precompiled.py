@@ -3,6 +3,7 @@
 
 import argparse
 import concurrent.futures
+import fcntl
 import json
 import shutil
 import subprocess
@@ -16,14 +17,16 @@ from benchmark_revisions import consumer, libraries
 
 
 def simultaneous(root, cache, backend, build, first, second, environment):
-    """Two real CLI processes contend for a key whose owner exits without publishing."""
+    """While Leaf is held, only the independent product Extra can be published."""
     store = cache / "precompiled" / environment
     # This fixture owns the store. Keep both consumer plans but remove the
     # libraries so the two clients really start with the same cold keys.
-    records = sorted(store.glob("*/*/record.json"))
-    shared = [r.parent for r in records if json.loads(r.read_text())["recipe"]["module"] != "Extra"]
-    for path in records:
-        shutil.rmtree(path.parent)
+    entries = {json.loads(r.read_bytes())["recipe"]["module"]: r.parent
+               for r in store.glob("*/*/record.json")}
+    if set(entries) != {"Kit", "Leaf", "Extra"}:
+        raise SystemExit("Incomplete cold-start fixture")
+    for path in entries.values():
+        shutil.rmtree(path)
     logs = [root / f"{backend} race {i}.log" for i in range(2)]
     # Leave a real OS lock behind until both clients report contention. The
     # operating system releases it at process exit, even without an unlock.
@@ -34,22 +37,35 @@ print("locked", flush=True)
 sys.stdin.read()
 """
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        with subprocess.Popen([sys.executable, "-c", holder, shared[0].with_suffix(".lock")],
+        with subprocess.Popen([sys.executable, "-c", holder, entries["Leaf"].with_suffix(".lock")],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:
             if owner.stdout.readline().strip() != "locked":
                 raise SystemExit("Could not lock a shared dependency")
             try:
                 jobs = [pool.submit(build, f"race {i}", project, None, offline=True, log=logs[i])
                         for i, project in enumerate([first, second])]
-                deadline = time.monotonic() + 60
-                while not all(p.exists() and "swiftdepot: waiting for" in p.read_text() for p in logs):
+                deadline = time.monotonic() + 120
+                waiting = "swiftdepot: waiting for Leaf from another build"
+                while not all(p.exists() and waiting in p.read_text(errors="replace") for p in logs):
                     if any(job.done() for job in jobs) or time.monotonic() > deadline:
-                        raise SystemExit("Both builds must wait on a common artifact")
+                        raise SystemExit("Both builds must wait for Leaf after exhausting ready work")
                     time.sleep(0.05)
+                # Check the shared store while the lock is *still held*. An
+                # elapsed-time comparison cannot establish this ordering.
+                if (owner.poll() is not None or not (entries["Extra"] / "record.json").is_file()
+                        or entries["Leaf"].exists() or entries["Kit"].exists()):
+                    raise SystemExit("Expected only Extra to be published before releasing Leaf")
+                # Neither client may monopolize Kit while waiting on Leaf.
+                # Extra must already be available for the next consumer.
+                for name in ("Kit", "Extra"):
+                    with entries[name].with_suffix(".lock").open("a") as probe:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                print(f"{backend}: published Extra while Leaf and its dependent Kit were blocked", flush=True)
             finally:
                 owner.stdin.close()
         a, b = [job.result() for job in jobs]
-    if (sorted(a["published"] + b["published"]) != ["Extra", "Kit", "Leaf"]
+    if (b["batches"][0] != ["Extra"] or "Leaf" not in b["contended"]
+            or sorted(a["published"] + b["published"]) != ["Extra", "Kit", "Leaf"]
             or not (a["joined"] or b["joined"]) or a["linked"] != ["Kit", "Leaf"]
             or b["linked"] != ["Extra", "Kit", "Leaf"]):
         raise SystemExit(f"Expected one producer per target: {a} {b}")
@@ -160,6 +176,9 @@ def compare(root, binary, backend, clients, env, release):
         if details.get("fallback") or (want is not None and (
                 set(hits) != set(want) or set(details["published"]) != set(learn))):
             raise SystemExit(f"Unexpected artifact selection: {details}\n{notes}")
+        if (sorted(m for batch in details["batches"] for m in batch) != details["published"]
+                or (want is not None and len(details["batches"]) != int(bool(learn)))):
+            raise SystemExit(f"Unexpected dependency batches: {details}")
         products = Path(details["products_path"])
         workspace = Path(report["packages_path"])
         if list((workspace / "checkouts").glob("*/SwiftDepot")):

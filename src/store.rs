@@ -22,24 +22,36 @@ pub fn run(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-pub fn lock(path: &Path) -> Result<File> {
-    lock_with_wait(path, || {})
+pub struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A concurrent process launch can retain a duplicate descriptor
+        // until exec. Release the claim now, before another product probes it.
+        let _ = self.0.unlock();
+    }
 }
 
-pub fn lock_with_wait(path: &Path, waiting: impl FnOnce()) -> Result<File> {
+fn lock_file(path: &Path) -> Result<File> {
     if let Ok(metadata) = path.symlink_metadata() {
         ensure!(metadata.is_file(), "expected a regular lock file");
     }
-    let file = File::options().create(true).append(true).open(path)?;
+    Ok(File::options().create(true).append(true).open(path)?)
+}
+
+pub fn lock(path: &Path) -> Result<Lock> {
+    let file = lock_file(path)?;
+    file.lock()?;
+    Ok(Lock(file))
+}
+
+pub fn try_lock(path: &Path) -> Result<Option<Lock>> {
+    let file = lock_file(path)?;
     match file.try_lock() {
-        Ok(()) => (),
-        Err(fs::TryLockError::WouldBlock) => {
-            waiting();
-            file.lock()?;
-        }
-        Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        Ok(()) => Ok(Some(Lock(file))),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(err.into()),
     }
-    Ok(file)
 }
 
 pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
@@ -302,6 +314,23 @@ pub fn file_stamp(m: &fs::Metadata) -> [u8; 64] {
     .as_flattened()
     .try_into()
     .unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn dropping_a_claim_releases_the_lock_even_with_a_duplicate_descriptor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("library.lock");
+    let owner = lock(&path)?;
+    let inherited = owner.0.try_clone()?;
+    assert!(try_lock(&path)?.is_none());
+    drop(owner);
+    let next = try_lock(&path)?.expect("the original claim was released");
+    drop(inherited);
+    assert!(try_lock(&path)?.is_none());
+    drop(next);
+    assert!(try_lock(&path)?.is_some());
+    Ok(())
 }
 
 #[cfg(test)]

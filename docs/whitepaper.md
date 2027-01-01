@@ -31,37 +31,43 @@ libraries can take longer than compiling everything together.
 
 ## One producer, two consumers
 
-Imagine Reader uses Kit and Editor uses Kit plus Extra. Both build for the
-same destination. They use one cache and two scratch directories.
+Imagine Reader uses Kit, which imports Leaf. Editor needs Kit and an
+unrelated library, Extra. Both apps target the same destination and use
+one cache with separate scratch directories.
 
 ```text
-Reader              Editor
-Claim Kit           Look up Kit
-Build Kit           Wait for Kit
-Publish Kit
-Unlock Kit -------> Verify Kit
-Build Reader        Build Extra
-                    Publish Extra
-                    Build Editor
+Reader                      Editor
+Claim Leaf and Kit          Find Leaf busy
+Build Leaf and Kit          Build Extra
+                            Publish Extra
+Publish Leaf and Kit -----> Verify Leaf and Kit
+Build Reader                Build Editor
 ```
 
-Editor avoids compiling Kit again. It still spends time waiting, verifying
-bytes and copying the library. When all eligible entries exist, SwiftDepot
-skips the dependency build entirely.
+Editor can finish Extra while Reader is compiling. A third client can
+use Extra immediately. Editor waits only if it runs out of ready work.
+If Reader exits early, Editor checks for each published result and
+takes over any unfinished work.
 
-A producer compiles its missing libraries in a single native batch. It
-checks the batch's lockfile and workspace before publishing individual
-libraries. A client that needs one library may therefore wait for the
-whole batch. Grouping the work avoids launching Xcode or SwiftPM
-separately for every target.
+The unit of reuse is a **module**. The unit of scheduling is a **library
+product**. SwiftPM and Xcode can compile everything a product imports.
+Asking them to build Kit while another process owns Leaf could silently
+compile Leaf twice. SwiftDepot checks every eligible module reachable
+from each product before including it in a temporary package.
 
-In a simultaneous build of two macOS apps, one app prepared 14 modules
-and the other needed 19. Five were identical. The second process waited
-6.49 seconds and started its remaining work 15.25 seconds into the run.
-The first process started compiling its app at 15.71 seconds and
-finished at 30.11 seconds. The two consumers used **28 distinct archives
-for 33 library requests**. Seven additional names overlapped but had
-different pinned inputs and stayed separate.
+With no competition, SwiftDepot asks the native tool to build all missing
+libraries together. When some products are blocked, it builds the ready
+ones together, then checks for newly available products. A producer
+releases its claims together to help waiting clients pick up all its
+libraries in one pass. When all eligible entries exist, the app skips dependency
+compilation entirely. Verifying and copying libraries still takes time.
+
+In a [simultaneous build](#what-waiting-costs) of two macOS apps, the
+first app needed 14 modules and the second needed 19. Five matched.
+The second app could build ten of its own modules while the first app
+was preparing the shared libraries. The last four needed shared code.
+The apps used **28 distinct archives for 33 library requests**. Seven
+other common names had different pinned inputs and stayed separate.
 
 In a separate build, we aligned just two repository revisions in a
 disposable copy of the second project. It reused 12 of its 19 libraries.
@@ -134,19 +140,24 @@ give the same key.
    Xcode 26 can identify a package by its exact URL and expose Swift code
    as an object file. SwiftDepot checks the pinned checkout and Swift
    sources in both graph formats.
-3. **Claim.** SwiftDepot verifies shared entries. It takes a file lock per
-   missing target in a consistent order, then checks again. Another process
-   may have filled that entry. The order prevents two overlapping batches
-   from each waiting for a lock held by the other.
-4. **Compile.** A temporary package requests only the products needed for
-   missing libraries. It uses the same lockfile, including branch and
-   revision overrides. The native build system orders the targets in one
-   batch and can use libraries that were already available.
+3. **Claim.** SwiftDepot verifies available libraries in parallel and
+   tries each missing target's file lock without blocking. Under each
+   lock it checks for a new publication. If a product needs a busy target,
+   SwiftDepot releases that product's tentative locks. An earlier ready
+   product keeps its own claims.
+4. **Compile.** A temporary package requests the ready products. It uses
+   the same lockfile, including branch and revision overrides. The native
+   build system orders the targets and uses previously verified libraries.
 5. **Publish.** SwiftDepot checks the workspace and lockfile, uses Apple's
    `libtool` to package each relocatable object as a static archive, and
    adds the compiled Swift module. It hashes the slice, publishes the
    directory by rename and releases the target lock.
-6. **Consume.** A private build view exposes verified copies through SwiftPM
+6. **Check again.** Repeat steps 3–5 while work is ready. When every
+   remaining product needs the same busy library, SwiftDepot waits for
+   the OS lock. With multiple blockers it checks just those locks every
+   50 milliseconds and retries when any one is free. A waiting client
+   holds no library claims, so clients cannot deadlock each other.
+7. **Consume.** A private build view exposes verified copies through SwiftPM
    binary targets. Native tools still build local code and unsupported
    targets, copy resources, run app scripts and link the executable. The
    original manifests and the user's project files stay unchanged.
@@ -208,8 +219,14 @@ the same value cannot override other differences.
 When environments match, compare the exact URLs and commits for the
 module and its imports. A new project can have `plan_hit: false` and
 still show all its libraries under `reused`. The `joined` list identifies
-entries found after the second check under a lock. Compare `wait_ms` with
-total wall time to see what waiting cost.
+entries found on a second check under a lock.
+
+Compare `contended` with `batches` to see which libraries were busy and
+which ones SwiftDepot built together. A busy library may be ready by
+the time the independent batch finishes. In that case it can appear in
+`joined` with zero `wait_ms`. Measure both apps through the last exit.
+Less waiting can coincide with more competition for CPU time or an
+additional launch of the native build tool.
 
 ## Failure and recovery
 
@@ -321,4 +338,4 @@ and inspect `stats.build.precompiled` with `--json-stats`. Compare wall time
 and the libraries actually present in the consumer's products. A compiler
 cache hit count alone cannot tell you how long the app build took.
 
-[Target selection](../src/build/precompiled/products.rs) · [Build environment](../src/build/precompiled/settings.rs) · [Locking and publication](../src/build/precompiled.rs) · [Archive construction](../src/build/precompiled/artifact.rs)
+[Target selection](../src/build/precompiled/products.rs) · [Build environment](../src/build/precompiled/settings.rs) · [Scheduling](../src/build/precompiled/schedule.rs) · [Publication](../src/build/precompiled.rs) · [Archive construction](../src/build/precompiled/artifact.rs)

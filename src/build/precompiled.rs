@@ -2,6 +2,7 @@
 //! The shared store never contains a build database or a mutable checkout.
 mod artifact;
 mod products;
+mod schedule;
 mod settings;
 mod stage;
 mod view;
@@ -12,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use settings::Settings;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -65,6 +66,8 @@ pub(super) struct Stats {
     reused: Vec<String>,
     published: Vec<String>,
     joined: Vec<String>,
+    contended: BTreeSet<String>,
+    batches: Vec<Vec<String>>,
     linked: Vec<String>,
     prepare_ms: u128,
     wait_ms: u128,
@@ -151,8 +154,6 @@ impl Plan {
         Ok(saved.jobs)
     }
 
-    // Claim missing targets in a total order so overlapping native batches
-    // cannot deadlock. Look up each entry again after waiting for its writer.
     // Every lock is released before the consuming app's build starts.
     fn fill(
         &mut self,
@@ -163,93 +164,56 @@ impl Plan {
         stats: &mut Stats,
     ) -> Result<()> {
         let jobs = self.jobs(build, graph, stats)?;
-        let mut entries = jobs
-            .recipes
-            .iter()
-            .map(|r| {
-                ensure!(
-                    module_name(&r.module)
-                        && r.inputs.contains_key(&r.identity)
-                        && r.inputs.iter().all(|(id, hash)| graph
-                            .pins
-                            .iter()
-                            .any(|pin| &pin.identity == id && &pin.source_id() == hash)),
-                    "invalid precompiled target"
-                );
-                Ok((r.entry(&self.root)?, r))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        ensure!(
-            entries.windows(2).all(|p| p[0].0 != p[1].0),
-            "duplicate target key"
-        );
+        let mut entries = BTreeMap::new();
+        for recipe in &jobs.recipes {
+            ensure!(
+                module_name(&recipe.module)
+                    && recipe.inputs.contains_key(&recipe.identity)
+                    && recipe.inputs.iter().all(|(id, hash)| graph
+                        .pins
+                        .iter()
+                        .any(|pin| &pin.identity == id && &pin.source_id() == hash)),
+                "invalid precompiled target"
+            );
+            let target = schedule::Target {
+                entry: recipe.entry(&self.root)?,
+                recipe,
+            };
+            ensure!(
+                entries.insert(recipe.module.as_str(), target).is_none(),
+                "duplicate target key"
+            );
+        }
         // Verify independent shared entries in parallel before taking locks.
         let ready: Vec<_> = entries
             .into_par_iter()
-            .map(|(entry, recipe)| {
-                let hit = recipe.lookup(&entry, &self.settings.id);
-                (entry, recipe, hit)
+            .map(|(name, target)| {
+                let hit = target.recipe.lookup(&target.entry, &self.settings.id);
+                (name, target, hit)
             })
             .collect();
-        let mut claims = vec![];
-        for (entry, recipe, hit) in ready {
-            let hit = if let Some(hit) = hit {
-                hit
+        let mut queue = schedule::Queue {
+            environment: &self.settings.id,
+            products: &jobs.products,
+            pending: BTreeMap::new(),
+        };
+        for (name, target, hit) in ready {
+            if let Some(hit) = hit {
+                stats.reused.push(name.to_owned());
+                self.hits.push(hit);
             } else {
-                let start = Instant::now();
-                let lock = store::lock_with_wait(&entry.with_extension("lock"), || {
-                    eprintln!(
-                        "swiftdepot: waiting for {} from another build",
-                        recipe.module
-                    );
-                })?;
-                stats.wait_ms += start.elapsed().as_millis();
-                let Some(hit) = recipe.lookup(&entry, &self.settings.id) else {
-                    claims.push((entry, recipe, lock));
-                    continue;
-                };
-                stats.joined.push(recipe.module.clone());
-                hit
-            };
-            stats.reused.push(recipe.module.clone());
-            self.hits.push(hit);
+                queue.pending.insert(name, target);
+            }
         }
-        if !claims.is_empty() {
-            let requested = jobs
-                .products
-                .iter()
-                .filter(|p| claims.iter().any(|(_, r, _)| p.modules.contains(&r.module)))
-                .collect::<Vec<_>>();
-            let names = claims
-                .iter()
-                .map(|(_, r, _)| r.module.as_str())
-                .collect::<Vec<_>>();
-            eprintln!(
-                "swiftdepot: building dependencies first: {}",
-                names.join(", ")
-            );
-            let temp = tempfile::tempdir_in(self.packages.parent().unwrap())?;
-            let start = Instant::now();
-            let products = self.compile(build, graph, receipt, checks, &requested, temp.path())?;
-            stats.dependency_build_ms = start.elapsed().as_millis();
-            let start = Instant::now();
-            let built = claims
-                .into_par_iter()
-                .map(|(entry, recipe, lock)| {
-                    let hit = recipe
-                        .publish(&entry, &products, &self.settings)
-                        .with_context(|| format!("publishing {}", recipe.module));
-                    drop(lock);
-                    hit
-                })
-                .collect::<Result<Vec<_>>>()?;
-            stats.published = built
-                .iter()
-                .map(|hit| hit.record.recipe.module.clone())
-                .collect();
-            self.hits.extend(built);
-            stats.publish_ms = start.elapsed().as_millis();
+        loop {
+            match queue.claim(&mut self.hits, stats)? {
+                schedule::Next::Build(batch) => {
+                    let built = self.build_batch(batch, build, graph, receipt, checks, stats)?;
+                    self.hits.extend(built);
+                }
+                schedule::Next::Wait(busy) => queue.wait(busy, stats)?,
+                schedule::Next::Done => break,
+            }
         }
         self.hits
             .sort_by(|a, b| a.record.recipe.module.cmp(&b.record.recipe.module));
@@ -257,6 +221,50 @@ impl Plan {
         stats.joined.sort();
         stats.published.sort();
         Ok(())
+    }
+
+    fn build_batch(
+        &self,
+        batch: schedule::Batch<'_>,
+        build: &Build,
+        graph: &Graph,
+        receipt: &Receipt,
+        checks: &Verification<'_>,
+        stats: &mut Stats,
+    ) -> Result<Vec<artifact::Hit>> {
+        let names = batch
+            .claims
+            .iter()
+            .map(|(t, _)| t.recipe.module.clone())
+            .collect::<Vec<_>>();
+        eprintln!(
+            "swiftdepot: building dependencies first: {}",
+            names.join(", ")
+        );
+        stats.batches.push(names);
+        let temp = tempfile::tempdir_in(self.packages.parent().unwrap())?;
+        let start = Instant::now();
+        let products = self.compile(build, graph, receipt, checks, &batch.products, temp.path())?;
+        stats.dependency_build_ms += start.elapsed().as_millis();
+        let start = Instant::now();
+        // Release the claims together. Waiting clients can then collect a
+        // producer's results in one pass even when publication is parallel.
+        let built = batch
+            .claims
+            .par_iter()
+            .map(|(target, _)| {
+                target
+                    .recipe
+                    .publish(&target.entry, &products, &self.settings)
+                    .with_context(|| format!("publishing {}", target.recipe.module))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        drop(batch);
+        stats
+            .published
+            .extend(built.iter().map(|hit| hit.record.recipe.module.clone()));
+        stats.publish_ms += start.elapsed().as_millis();
+        Ok(built)
     }
 }
 

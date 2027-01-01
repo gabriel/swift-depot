@@ -39,10 +39,14 @@ default in Release. The precompiled path selects arm64 for both phases.
 The replay also checks that an explicit arm64 request and an implicit one
 share the same libraries.
 
-The concurrency check takes an OS lock in a separate process, removes the
-libraries and starts two clients. Both must reach the lock before that
-process exits. Together they must publish exactly three modules for five
-uses. The check allows either consumer to win the race. Each executable
+The concurrency check removes the prepared libraries and uses a separate
+process to lock Leaf. Two clients need Kit, which imports Leaf. The
+second client also needs Extra. The test holds Leaf until Extra is
+published and both clients have run out of ready work. It checks that
+neither client published Kit or kept a lock on Kit or Extra. The lock
+owner then exits without publishing Leaf. Together the clients must
+publish exactly three modules for five uses, with either client allowed
+to take over. Each executable
 runs and verifies a Swift value, a call through a C target and a custom
 compilation condition. A damaged library forces a targeted repair. A broken
 app must fail after publication and leave reusable libraries for the next
@@ -557,7 +561,7 @@ Include the cost of saving and restoring a CI cache before deciding to keep it.
 | Native boundary (`src/swiftpm.rs`) | The resolver owns manifest evaluation and remote archive checksums. The CLI now applies identical path checks before caching and replaying artifact records. | Workspace state is coupled to SwiftPM v7. A new layout should fail closed until tested. A local digest cannot authenticate a cache supplied by an untrusted writer. |
 | Concurrency (`src/main.rs`) | Locks guard each destination, graph fill, source and artifact. Processes waiting for a fill now release the graph lock before copying an already published result. | Each process owns its worker pool. Several simultaneous worktrees can still compete for disk bandwidth. Never clear a live cache. |
 | Native builds (`src/build.rs`) | By default a locked Xcode or SwiftPM build can fill the dependency cache in one invocation. Prefix mappings allow Xcode to replay compiler output across private directories. | Xcode still loads the package graph. A cold fill holds the graph lock through the first build. Linked products, script results and DerivedData stay in the worktree. |
-| Precompiled libraries (`src/build/precompiled/`) | Preparation uses the native target graph, checks keyed static libraries and publishes them under ordered per-target locks before starting the app. | Assumes stable pinned inputs and conventional manifests. The PIF format and product layout are toolchain-specific. Unsupported inputs can add planning time before a source build. |
+| Precompiled libraries (`src/build/precompiled/`) | Preparation uses the native target graph, groups ready products and publishes verified libraries before starting the app. Waiting clients release their library locks first. | Assumes stable pinned inputs and conventional manifests. The PIF format and product layout are toolchain-specific. Unsupported inputs can add planning time before a source build. |
 | Integration and releases | Tests cover offline restores, corruption, failed publication, concurrent worktrees, cache eviction and a Swift build after removing the remote. CI also runs the archived executable against two packages. | CI tests a generated XCFramework and a two-project workspace on the oldest and newest eligible Xcodes installed on the runner. The archive is seeded locally, so the test excludes HTTP and authentication. |
 
 The review reproduced a stale hit by adding `Package@swift-6.swift` with

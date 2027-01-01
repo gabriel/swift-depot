@@ -27,6 +27,7 @@ h2,footer { margin:2.25em 0 .65em; padding-top:1.15em; border-top:1px solid var(
 h2 { font-size:1.5rem }
 h3 { margin-top:1.9em; font-size:1.2rem }
 a { color:var(--link); text-underline-offset:.16em }
+a:focus-visible, [tabindex]:focus-visible { outline:2px solid var(--link); outline-offset:3px }
 h1+p,footer { font-size:.92rem; margin-bottom:2rem }
 p,li { overflow-wrap:anywhere }
 ol,ul { padding-left:1.35em }
@@ -39,15 +40,32 @@ table { width:100%; border-collapse:collapse; font: .92rem/1.55 system-ui,sans-s
 th,td { padding:.7em .75em .7em 0; vertical-align:top; border-bottom:1px solid var(--line) }
 th { white-space:nowrap }
 td:first-child { min-width:6em; font-weight:550 }
+th:last-child,td:last-child { padding-right:0 }
+@media (max-width:600px) {
+  body { font-size:1.05rem }
+  h2 { font-size:1.35rem }
+  table,pre { font-size:.88rem }
+  h1+p a,p code,li code { display:inline-block; max-width:100% }
+  .language-sh { white-space:pre-wrap; overflow-wrap:anywhere }
+  td:first-child { min-width:0 }
+  th { white-space:normal }
+}
 @media print {
   :root { --ink:#111; --paper:white; --link:#111 }
-  body { font-size:11pt }
+  body { font-size:11pt; line-height:1.5 }
   main { width:100%; padding:0 }
   h1,h2,h3 { break-after:avoid }
-  h2 { font-size:15pt; margin-top:1.2em; padding-top:.8em }
+  h1 { font-size:24pt }
+  h2 { font-size:15pt; margin-top:1.1em; padding-top:.7em }
+  h3 { font-size:12pt; margin-top:1em }
+  p,h1+p,li { margin-block:.7em }
+  p code,li code { white-space:nowrap }
   table,pre { font-size:9pt }
-  .scroll,pre { overflow:visible }
-  pre,tr { break-inside:avoid }
+  .scroll,pre { overflow:visible; margin-block:.8em }
+  pre { padding:.5em }
+  th,td { padding-block:.48em }
+  pre,.scroll,tr,li,p { break-inside:avoid }
+  #measurements { break-before:page }
   footer { display:none }
 }
 """.strip()
@@ -60,12 +78,14 @@ def render(source, revision):
     body = re.sub(r'href="([^"#][^"]*)"', lambda m: f'href="{urljoin(base, m[1])}"', body)
     body = body.replace("<pre>", '<pre tabindex="0">')
     body = body.replace("<table>", '<div class="scroll" tabindex="0"><table>')
+    body = body.replace("<th>", '<th scope="col">')
     body = body.replace("</table>", "</table></div>")
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="How SwiftDepot shares pinned Swift libraries across concurrent builds, when a Git commit is reusable and what five apps saved.">
 <title>Build a Swift dependency once · SwiftDepot</title>
 <style>{STYLE}</style>
 </head>

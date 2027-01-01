@@ -2,14 +2,32 @@
 
 [SwiftDepot](https://github.com/gabriel/swift-depot) · [Usage](../README.md#build-dependencies-first) · [Measurements](#measurements) · [Reproduce the experiment](#reproduce-the-experiment)
 
-Two apps use the same revision of a Swift library. The second app should be
-able to link the first app's library, even while the first app is still
-compiling. It should also be able to use that library if the first app fails.
+When two apps need the same Swift library, one build can prepare it for
+both. With `build --precompiled`, SwiftDepot builds missing libraries
+first, publishes them to a shared local cache, then starts compiling
+the app. Another build on that Mac can use the libraries immediately,
+even if the first app later fails to compile.
 
-SwiftDepot's `build --precompiled` mode makes that possible on one Mac.
-It gives a library its own cache entry and publishes the entry as soon as
-the dependency build succeeds. Each app keeps a private build directory.
-Different apps can have different lockfiles.
+The apps can have different lockfiles. They need to agree on the
+library's Git commit, the commits it imports and the build environment.
+In a [two-app experiment](#what-waiting-costs), preparing the cache
+once cut the time for the next pair of builds from 53.22 to 32.92
+seconds. The first pair took longer, at 70.80 seconds.
+
+Use one cache per trusted user and one scratch directory per worktree.
+Run the same command from each package directory with a [source build
+of SwiftDepot](../README.md#build-with-the-compiler-cache).
+
+```sh
+"$SWIFTDEPOT_BIN" --cache "$HOME/Library/Caches/swiftdepot" \
+  --scratch "$PWD/.build/swiftdepot" --json-stats \
+  build --precompiled package .
+```
+
+SwiftDepot prepares missing libraries automatically. There is no separate
+prebuild command, background service or list of dependencies to maintain.
+Use this mode for repeated fresh builds. For a single build, preparing
+libraries can take longer than compiling everything together.
 
 ## One producer, two consumers
 
@@ -17,25 +35,54 @@ Imagine Reader uses Kit and Editor uses Kit plus Extra. Both build for the
 same destination. They use one cache and two scratch directories.
 
 ```text
-Time runs down          Reader                   Editor
-
-                        Claim Kit                Look up Kit
-                        Build Kit                Wait for Kit
-                        Publish Kit -----------> Verify Kit
-                        Release lock             Build and publish Extra
-                        Build Reader             Build Editor
+Reader              Editor
+Claim Kit           Look up Kit
+Build Kit           Wait for Kit
+Publish Kit
+Unlock Kit -------> Verify Kit
+Build Reader        Build Extra
+                    Publish Extra
+                    Build Editor
 ```
 
-A miss costs a build. The second process can still pay for waiting, checking
-bytes and copying the library. It avoids compiling Kit again. When all
-required entries exist, SwiftDepot skips the dependency build entirely.
+Editor avoids compiling Kit again. It still spends time waiting, verifying
+bytes and copying the library. When all eligible entries exist, SwiftDepot
+skips the dependency build entirely.
+
+A producer compiles its missing libraries in a single native batch. It
+checks the batch's lockfile and workspace before publishing individual
+libraries. A client that needs one library may therefore wait for the
+whole batch. Grouping the work avoids launching Xcode or SwiftPM
+separately for every target.
 
 In a simultaneous build of two macOS apps, one app prepared 14 modules
 and the other needed 19. Five were identical. The second process waited
-7.69 seconds and started its remaining work 17.62 seconds into the run.
-The first app finished at 34.99 seconds. The two consumers used **28
-distinct archives for 33 library requests**. Seven additional names
-overlapped but had different pinned inputs and stayed separate.
+6.49 seconds and started its remaining work 15.25 seconds into the run.
+The first process started compiling its app at 15.71 seconds and
+finished at 30.11 seconds. The two consumers used **28 distinct archives
+for 33 library requests**. Seven additional names overlapped but had
+different pinned inputs and stayed separate.
+
+In a separate build, we aligned just two repository revisions in a
+disposable copy of the second project. It reused 12 of its 19 libraries.
+A third project showed why the key includes imported commits. Its own
+library revision already matched, but a library it imported was different.
+Aligning that single imported revision made both libraries reusable.
+The timed comparisons use the original pins.
+
+## Why share a library when there is a compiler cache?
+
+A compiler cache can replay individual jobs within a build. Its keys
+depend on the inputs the compiler sees, including some paths. Reusing a
+complete library lets the next project skip those Swift jobs entirely.
+
+In the [Apple Silicon checks on Xcode 26.6](https://github.com/gabriel/swift-depot/actions/runs/53071328803),
+the second client replayed one of three Kit compiler jobs through Xcode
+and zero of two through SwiftPM. In separate precompiled tests on the
+same runner, we deleted the first client's scratch and compiler store.
+Both tools reused Kit and Leaf and built only the new library, Extra.
+The fixtures exercise different build paths. See the
+[app measurements](#measurements) for elapsed times.
 
 ## What counts as the same library?
 
@@ -84,6 +131,9 @@ give the same key.
    sources and script phases stay out of the dependency build.
    If Xcode's optional build request is missing or incomplete, SwiftDepot
    uses the completed index response to identify the requested targets.
+   Xcode 26 can identify a package by its exact URL and expose Swift code
+   as an object file. SwiftDepot checks the pinned checkout and Swift
+   sources in both graph formats.
 3. **Claim.** SwiftDepot verifies shared entries. It takes a file lock per
    missing target in a consistent order, then checks again. Another process
    may have filled that entry. The order prevents two overlapping batches
@@ -126,8 +176,10 @@ build. There is no dynamic framework to embed.
   selects arm64 for both the library and the app, including Release
   builds. An explicit Intel or universal request takes the source path.
   Supported destinations are macOS, iOS Simulator and iOS device.
-  The two iOS destinations use different slices. The timings cover macOS and iOS
-  Simulator. A separate unsigned device build checks slice isolation.
+  SwiftDepot selects Swift Build explicitly for package builds with
+  precompiled libraries.
+  Each iOS destination uses its own slice. The timings cover macOS
+  and iOS Simulator. A separate unsigned device build checks slice isolation.
 - Assume a remote dependency's code and options follow its pinned inputs.
   SwiftDepot includes common compiler and deployment environment variables
   and explicit build flags. It cannot discover every file or variable a
@@ -141,6 +193,23 @@ build. There is no dynamic framework to embed.
 - A finished module may still require resource processing or a link
   step. SwiftDepot never shares an app bundle, writable checkout or build
   database. Compiler job caching can help with the remaining work.
+- `cache inspect` reports `precompiled_bytes` separately. Removing a graph
+  receipt leaves the libraries available to other apps. See the [storage
+  guide](../README.md#inspect-and-prune-the-cache) before clearing them.
+
+## Diagnosing a miss
+
+Look at `stats.build.precompiled` in a `--json-stats` report. The
+`environment` field should match across the two apps. If it differs,
+compare destinations, SDKs, flags and deployment settings first.
+`SWIFTDEPOT_BUILD_ENV` can separate builds further. Giving two builds
+the same value cannot override other differences.
+
+When environments match, compare the exact URLs and commits for the
+module and its imports. A new project can have `plan_hit: false` and
+still show all its libraries under `reused`. The `joined` list identifies
+entries found after the second check under a lock. Compare `wait_ms` with
+total wall time to see what waiting cost.
 
 ## Failure and recovery
 
@@ -154,11 +223,79 @@ build. There is no dynamic framework to embed.
 
 ## Measurements
 
-The [evaluation](evaluation.md#precompiled-libraries) describes the comparison
-with the default build path. Measure first use, fresh scratch with warm
-libraries, a no-op and an edit separately. A project that seldom rebuilds its
-dependencies may spend more time preparing or verifying libraries than it
-saves.
+We compared the ordinary SwiftDepot build and `--precompiled` on five
+private apps. Each project used its original lockfile and its own cache.
+We primed both build paths before collecting the pairs below.
+For each fresh build we kept the app checkout fixed and created a new
+scratch directory with no local build products. The times are medians
+in seconds, **default → precompiled**. Wins count pairs where using
+prepared libraries saved time.
+
+| App | Libraries | Fresh (s) | Time saved | Wins |
+| --- | --- | --- | --- | --- |
+| A | 14 | 15.05 → 11.32 | +24.8% | 8/8 |
+| B | 19 | 20.21 → 15.50 | +23.3% | 8/8 |
+| C | 16 | 42.69 → 25.51 | +40.3% | 8/8 |
+| D | 2 | 11.50 → 11.06 | +3.9% | 7/8 |
+| E | 17 | 23.78 → 17.43 | +26.7% | 8/8 |
+
+A and B are macOS Xcode projects. C and D are macOS SwiftPM executables.
+E targets iOS Simulator. C used a separate Mac mini guest. Compare within
+a row. Each app had eight fresh pairs, six no-ops and six edits per mode.
+Prepared libraries saved time in **39 of 40** fresh pairs.
+
+The first build also pays to prepare the libraries. App A took 24.72
+seconds after the ordinary build had primed the source and compiler
+caches. At 3.73 seconds saved per fresh build, about three more fresh
+builds would recover the extra cost. That estimate depends on keeping
+the same commits and settings.
+
+A developer editing a file in one checkout sees a different workload.
+Precompilation saved time in 16 of 30 edit pairs and 19 of 30 no-op pairs.
+For app D, with two eligible libraries, all six no-ops took longer.
+Keep the ordinary build for short-lived experiments. Measure the edit
+loop separately before making this a default.
+
+The [evaluation](evaluation.md#precompiled-libraries) includes setup costs,
+empty compiler caches, paired results and checks on the products. These
+measurements cover builds. The public fixture also runs its executables.
+
+### What waiting costs
+
+We ran A and B together under four conditions and rotated the order
+over four rounds. We aligned their Xcode flags and kept the original
+pins. Each trial started with cached sources, an empty Xcode compiler
+cache and no local build products. The table shows medians. **Wait**
+adds up the two processes' time at library locks. **Both done** measures
+from the first start to the last exit, including the project wrappers.
+The default row uses the same executable without `--precompiled`.
+The separate row uses distinct `SWIFTDEPOT_BUILD_ENV` values. Both apps
+share Xcode's compiler cache in every row.
+
+| Two concurrent builds | Published | Reused | Wait (s) | Both done (s) |
+| --- | --- | --- | --- | --- |
+| Default build | — | — | 0.00 | 53.22 |
+| Separate libraries, empty | 33 | 0 | 0.00 | 68.74 |
+| Shared libraries, empty | 28 | 5 | 15.30 | 70.80 |
+| Shared libraries, prepared | 0 | 33 | 0.00 | 32.92 |
+
+The first shared build avoided five duplicate compilations. It took
+33.0% more time than the default and 3.0% more than preparing separate
+libraries. Sharing beat separate preparation in one of four rounds.
+While a process waits for a shared library, its independent work can
+also be delayed.
+
+With all 28 libraries ready, the two apps took **38.1% less time**
+than the default and finished sooner in all four rounds. These
+results depend on how much work the apps share and when it becomes available.
+
+We counted Xcode's `SwiftDriver` actions for the selected libraries.
+The counts were stable across all four rounds. The default and separate
+builds scheduled 33 Swift driver actions each, the first shared build
+scheduled 28, and the prepared build scheduled zero. With `--precompiled`,
+all of those Swift actions ran before the respective app build started.
+The apps still compiled one small C file per library. Xcode can replay
+individual compiler jobs inside a driver action.
 
 ## Reproduce the experiment
 
@@ -183,3 +320,5 @@ For a real project, use [the CLI examples](../README.md#build-dependencies-first
 and inspect `stats.build.precompiled` with `--json-stats`. Compare wall time
 and the libraries actually present in the consumer's products. A compiler
 cache hit count alone cannot tell you how long the app build took.
+
+[Target selection](../src/build/precompiled/products.rs) · [Build environment](../src/build/precompiled/settings.rs) · [Locking and publication](../src/build/precompiled.rs) · [Archive construction](../src/build/precompiled/artifact.rs)

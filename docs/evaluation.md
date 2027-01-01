@@ -4,7 +4,7 @@ SwiftDepot works best for developers and trusted macOS runners that
 repeatedly restore the same locked dependencies into independent worktrees.
 Keep the cache and worktrees on the same APFS volume where possible.
 For a one-off build with no persistent cache, native resolution is simpler
-and won both cold comparisons below.
+and won both cold restore comparisons below.
 
 ## Performance
 
@@ -27,10 +27,11 @@ a resource package and changes the graph. After removing the producer's
 scratch directory and compiler store, the second client must reuse Kit and
 Leaf, build only Extra and print the value read from its resource bundle.
 
-An Xcode project then reuses Kit and Leaf from the package build. Its only
-use of Kit is a class lookup by name. Without a reference that pulls the
-object from its static library, the app built successfully but the lookup
-failed. The fixture runs the executable and requires the class to be
+An Xcode project then reuses Kit and Leaf from the package build.
+It selects a different DerivedData path and, in Debug, lets the project
+choose the configuration. It uses Kit only for a class lookup by name.
+Without a reference that pulls the object from its static library, the
+app built successfully but the lookup failed. The fixture runs the executable and requires the class to be
 present. The shorter Release check disables SwiftDepot's compiler cache
 and exercises SwiftPM's default product selection. It checks the resulting
 executables with `lipo`. Xcode 26 can request both Mac architectures by
@@ -65,11 +66,12 @@ different package graphs. The apps and their source repositories are private.
 - **First use.** Prime the ordinary graph and caches, discard the workspace
   and time the candidate creating its first libraries. Record this once,
   separately from the paired samples. The cost includes the app itself.
-- **Fresh.** Delete scratch and derived products between runs. For Xcode,
-  make the same APFS clone of the compiler cache after both primers for
-  each arm. For SwiftPM, leave the baseline on its default engine. The
-  candidate explicitly selects Swift Build for the private view. Retain
-  the package store. Only the candidate uses previously prepared libraries.
+- **Fresh.** Keep the checkout path fixed. Delete scratch and derived
+  products between runs. For Xcode, give each arm an independent APFS
+  clone of the compiler cache after both primers. For SwiftPM, leave
+  the baseline on its default engine. The candidate explicitly selects
+  Swift Build for the private view. Retain the package store. Only the
+  candidate uses previously prepared libraries.
 - **No-op and edit.** Reuse each arm's private scratch after a fresh build.
   Check that a no-op preserves the selected app object, add a private Swift
   declaration, require the object to rebuild and restore the source bytes.
@@ -90,9 +92,171 @@ In a separate concurrency run, two of the apps used a new, empty library
 namespace, the same Mac destination and aligned command-line settings.
 They requested 33 libraries and produced 28 distinct entries. Five were
 shared and seven other common module names had different input commits.
-The second build obtained the five archives while the first app was still
-building. This measures duplication under compatible settings. App-specific
+The second build obtained the five archives before the first app started
+compiling. This measures duplication under compatible settings. App-specific
 overrides can cause different environment keys in ordinary workflows.
+
+#### Paired build results
+
+We compared [the merged default](https://github.com/gabriel/swift-depot/commit/4bc304fafe518db26b14e3e02438bfee2d56612c)
+with [the measured candidate](https://github.com/gabriel/swift-depot/commit/88adfb9bdc576a8cd7d1cef487a0bbdd6431cd58).
+The labels match the [whitepaper](whitepaper.md#measurements).
+A and B are macOS Xcode projects. D is a macOS SwiftPM executable. E uses
+the generic arm64 iOS Simulator. They ran serially on an M2 Pro with
+10 CPU cores, 32 GiB RAM, macOS 27.3 and Xcode 27.3 with Swift 6.4.4.
+C is a macOS SwiftPM executable on a separate Mac mini guest with 8 CPUs,
+8 GiB RAM, macOS 27.3 and Xcode 27.2 with Swift 6.4.2. All five used Debug
+builds. The Xcode projects were unsigned. Compare the two paths within
+each row. **Time saved** applies to fresh builds.
+
+| App | Libraries | Fresh (s) | Time saved | No-op (s) | App edit (s) |
+| --- | --- | --- | --- | --- | --- |
+| A | 14 | 15.05 → 11.32 | +24.8% | 8.01 → 7.71 | 13.26 → 13.12 |
+| B | 19 | 20.21 → 15.50 | +23.3% | 5.04 → 5.04 | 16.96 → 17.22 |
+| C | 16 | 42.69 → 25.51 | +40.3% | 3.23 → 2.80 | 10.26 → 9.65 |
+| D | 2 | 11.50 → 11.06 | +3.9% | 1.10 → 1.25 | 2.58 → 2.73 |
+| E | 17 | 23.78 → 17.43 | +26.7% | 5.89 → 5.10 | 22.27 → 21.13 |
+
+Times are medians of wall time in seconds. Each arrow goes from the
+default to the precompiled path. There were 234 complete builds including
+the ten initial runs. Each app supplied eight fresh pairs, six no-op
+pairs and six edit pairs. The Xcode projects also supplied four pairs
+each with an empty compiler cache. Each paired invocation used
+`--offline --incremental` with the original pins.
+
+These five apps used different build settings. Each had its own cache
+to measure reuse across fresh builds of the same project. The stores
+held 68 library entries in total. Across 112 precompiled builds the
+harness verified 1,560 uses of those entries by comparing the installed
+archive digests to the originals. Every build used a cached plan and
+reported zero dependency build time. The [concurrent builds](#concurrent-builds)
+below measure sharing between projects.
+
+The next table shows time saved and pairs won. We subtract the
+precompiled median from the default median and divide by the default
+median before rounding. Negative values mean longer builds. A small
+median difference can disagree with pairwise wins when runs vary.
+
+| App | Fresh | No-op | App edit | Empty compiler cache |
+| --- | --- | --- | --- | --- |
+| A | +24.8% (8/8) | +3.7% (6/6) | +1.1% (5/6) | +39.8% (4/4) |
+| B | +23.3% (8/8) | 0.0% (3/6) | −1.5% (0/6) | +31.1% (4/4) |
+| C | +40.3% (8/8) | +13.3% (4/6) | +6.0% (4/6) | — |
+| D | +3.9% (7/8) | −13.6% (0/6) | −5.5% (1/6) | — |
+| E | +26.7% (8/8) | +13.5% (6/6) | +5.1% (6/6) | +32.8% (4/4) |
+
+Precompilation saved time in 16 of 30 edit pairs, 19 of 30 no-op pairs
+and all 12 pairs with an empty Xcode compiler store. In the first
+fresh pair for each app, the harness also compared the complete set of
+defined Swift names in the executable or debug dylib. It hashed the
+sorted unique `_$s` names from `nm -U -j` after stopping the timer.
+All five pairs matched. A separate check found definitions from
+all 68 selected modules in the linked images. Matching symbol names
+alone cannot demonstrate identical runtime behavior.
+
+#### How consistent were the savings?
+
+We repeated the five-app series after adding support for Xcode 26's
+project format and selecting arm64 explicitly. Both versions include
+the runtime lookup fix. The table shows fresh build time saved in the
+[first series](https://github.com/gabriel/swift-depot/commit/fdaf2c5d6c8e0ff8f031f1c7f05b4f73028b9188)
+and the repeat above. Each series had its own library store and compiler
+cache. The final column counts pairs won across both series. All other
+measurements in this section use the repeat. We stopped a separate run
+on the guest when an unrelated CI job started and reran the full series
+for that app. No partial runs contribute to these tables.
+
+| App | First series | Repeat | Combined wins |
+| --- | --- | --- | --- |
+| A | +28.2% | +24.8% | 16/16 |
+| B | +23.7% | +23.3% | 16/16 |
+| C | +44.8% | +40.3% | 16/16 |
+| D | +0.4% | +3.9% | 14/16 |
+| E | +26.3% | +26.7% | 16/16 |
+
+The two runs agreed on the direction of the fresh-build savings for
+each app. Edits were less consistent. For C, the first series took
+5.3% longer for edits while the repeat saved 6.0%. E saved time on
+edits in both series.
+
+#### First use and empty compiler caches
+
+| App | First use (s) | Library phase (s) | Store (MiB) | Further builds |
+| --- | --- | --- | --- | --- |
+| A | 24.72 | 9.01 | 25.2 | 3 |
+| B | 35.99 | 11.76 | 43.3 | 4 |
+| C | 61.99 | 27.04 | 43.3 | 2 |
+| D | 21.43 | 8.42 | 0.9 | 23 |
+| E | 38.56 | 14.05 | 32.9 | 3 |
+
+First use is a single observation per app, after priming the default
+build. The library phase is included. Store size counts file bytes before
+APFS sharing and excludes private copies and compiler caches. The final
+column estimates the number of fresh builds needed to recover the
+first-use cost. Divide any premium over the default fresh median by the
+saving per fresh worktree and round up. This assumes the same revisions
+and settings. For D, the first series saved only 0.4% and the repeat
+saved 3.9%. A small change in the saving makes a large difference to
+the estimate. For a project this small, keep the ordinary build as
+the default.
+
+For the Xcode projects, removing the SwiftDepot-managed compiler store
+from both arms while retaining the precompiled libraries gave these
+medians across four pairs. OS caches and downloaded packages stayed warm.
+
+| App | Default (s) | Precompiled (s) | Time saved | Wins |
+| --- | --- | --- | --- | --- |
+| A | 28.08 | 16.91 | +39.8% | 4/4 |
+| B | 45.21 | 31.16 | +31.1% | 4/4 |
+| E | 40.73 | 27.38 | +32.8% | 4/4 |
+
+#### Concurrent builds
+
+The [whitepaper](whitepaper.md#what-waiting-costs) summarizes the first
+fill and reuse. For this test, A and B started together with matching
+Xcode settings, the original pins, a common cache for sources and
+validated graphs, and independent scratch directories. Each trial used
+a new empty compiler cache shared by the two builds. We timed from the
+first process start to the last exit, including both project wrappers.
+
+- **Default** runs the measured candidate without `--precompiled`.
+- **Separate** sets a distinct `SWIFTDEPOT_BUILD_ENV` for each app. That
+  forces separate library entries for all 33 requests.
+- **Shared, empty** starts with no precompiled entries or plans. One
+  client can wait for the other. The final column adds up the time both
+  processes spent acquiring library locks in this condition.
+- **Shared, ready** starts with 28 libraries and both plans from the
+  earlier handoff. All 33 requests must reuse those archive bytes.
+
+Each condition appeared once in each position. The first column gives
+the trial order using D for default, S for separate, E for shared and
+empty, and R for shared and ready. Times are in seconds.
+
+| Order | Default | Separate | Shared, empty | Shared, ready | Wait during first fill |
+| --- | --- | --- | --- | --- | --- |
+| D S R E | 53.78 | 71.49 | 69.64 | 33.78 | 14.89 |
+| S E D R | 52.66 | 68.40 | 70.16 | 33.00 | 15.28 |
+| E R S D | 52.64 | 67.14 | 71.46 | 32.55 | 15.67 |
+| R D E S | 53.83 | 69.09 | 71.43 | 32.84 | 15.31 |
+| Median | 53.22 | 68.74 | 70.80 | 32.92 | 15.30 |
+
+Sharing the first fill saved five Swift module builds in every round.
+It also delayed independent work. With prepared libraries the two apps
+finished sooner than the default in all four rounds. Xcode's build
+logs show 33, 33, 28 and zero `SwiftDriver` actions respectively for
+the selected library targets. Every precompiled consumer phase compiled
+a small C link file per target. The first shared preparation also compiled
+five of those files while using the other producer's libraries. A driver
+action can include compiler cache hits.
+
+In a separate experiment, we changed two revisions in a disposable copy of B
+to match A. B reused 12 of its 19 libraries, up from five. We also built
+D through an Xcode package scheme to match A's build engine. A direct
+dependency had the same commit in both projects but imported different
+revisions of another library. Both libraries stayed separate. Aligning
+the imported revision in a temporary copy of D let it reuse both. These
+builds were outside the timed app comparison. No pin changes were made
+to the original apps.
 
 ### Cross-project reuse
 

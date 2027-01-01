@@ -77,3 +77,11 @@ The temporary benchmark directory is abbreviated as `$WORK`.
 ## Follow-up prompt for GPT-6 Luna
 
 > In GPT-6 Luna, monitor the latest pushed head of gabriel/swift-depot PR #14 including the normalized arm64 settings. Verify the packaged CLI, Xcode 26 project, SwiftPM Release consumer and full Apple Silicon checks. Keep the tests meaningful. If a check fails, diagnose it, coordinate before changing measured Rust code, run focused tests, commit and push the fix and keep monitoring the new head. The five-app timings are running, so avoid local Apple builds. Report the final head, workflow URL and results. Do not merge, release, delegate or change app checkouts.
+
+## Follow-up prompt for GPT-6 Luna
+
+> Please keep monitoring run 46 without editing. My 88adfb9 already replaced the old lipo invocation with lipo -archs and an exact check for arm64. It passed the signed Release fixtures locally.
+
+## Follow-up prompt for GPT-6 Luna
+
+> In GPT-6 Luna, monitor the updated head of gabriel/swift-depot PR #14 through all Apple Silicon checks, including the signed precompiled artifact fixture. Verify that the workflow covers the latest pushed commit. If this change causes a failure, diagnose and fix it on codex/precompiled-artifacts, run focused tests, commit, push and monitor again. Keep the checks meaningful. Report the final head, workflow link, toolchain and results. Do not merge, tag, publish, delegate further or modify app checkouts.

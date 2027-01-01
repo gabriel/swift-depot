@@ -203,10 +203,12 @@ source paths, untracked external inputs or nonstandard build settings.
 
 This opt-in path builds **arm64 only** on macOS and iOS with Swift Build.
 SwiftDepot selects arm64 for the libraries and consumer, including Release.
+For SwiftPM, the precompiled view selects `--build-system swiftbuild`.
 An explicit `ARCHS=arm64` or SwiftPM `--arch arm64` selects the same cache
 entries. Use the ordinary build for universal binaries. Device and
 simulator use separate artifacts. Local packages, C targets, plugins and
 unsupported manifests stay with the native build.
+
 The first fill adds work. Measure a fresh worktree and a no-op build before
 adopting it for your workflow. See the [whitepaper](docs/whitepaper.md)
 for assumptions, failure handling and measurements. To read it offline
@@ -215,7 +217,8 @@ and open `target/whitepaper/index.html`.
 
 ### Share compiled dependencies by commit
 
-SwiftDepot enables revision reuse by default for `build xcode`. Point both
+By default, `build xcode` shares individual compiler jobs for pinned
+sources. Add `--precompiled` to share finished libraries too. Point both
 projects at the same `--cache` and give each one a private `--scratch`.
 For example, run these commands from a directory containing two apps.
 
@@ -446,11 +449,20 @@ Package.resolved + project or manifest + toolchain
    private workspace lock through compilation and rechecks the graph inputs
    and native dependency records. A stable per-pin input path lets the
    compiler reuse jobs independently of the consuming graph fingerprint.
+   With `--precompiled`, SwiftDepot first looks up each eligible library,
+   prepares missing ones together and publishes them before the app build.
 
 ## Performance
 
-See the [five-app evaluation](docs/whitepaper.md#measurements) for the
-cost of preparing libraries and the effect on clean and incremental builds.
+With warm caches and fresh scratch directories, `build --precompiled`
+saved time in **39 of 40 paired builds** across [five apps](docs/whitepaper.md#measurements).
+Median build time fell by **23.3% to 40.3%** for the four apps with 14–19
+eligible libraries. The app with two libraries saved 0.45 seconds (3.9%).
+
+The first fill takes extra work. At the measured rates, the four larger
+graphs would recover that cost in two to four more fresh builds. In-place
+edits were faster in 16 of 30 pairs. See the [first-use and incremental
+results](docs/evaluation.md#paired-build-results) before choosing a default.
 
 In a [four-package Xcode benchmark](docs/evaluation.md#compiled-builds),
 fresh builds took a median **3.47 s with compiler reuse** and **4.06 s
@@ -523,9 +535,12 @@ pin. Missing `replay` means no attributable remarks were observed. An
 up-to-date target, a binary package or an unfamiliar log format can all
 produce this result. Neither the counters nor log text affect cache decisions.
 
-For `build --precompiled`, inspect `stats.build.precompiled` in the JSON
-report. `published` lists newly built modules. `reused` includes `joined`,
-the hits found after taking a lock. `linked` lists the libraries observed in
+For projects with Git pins, `build --precompiled` adds
+`stats.build.precompiled` to the JSON report. Compare `environment` across
+apps to check whether their build settings match. A plan miss in one app
+can still reuse libraries another app prepared. `published` lists newly
+built modules. `reused` includes `joined`, the hits found after taking
+a lock. `linked` lists the libraries observed in
 the consumer's build products. `workspace_path` and `products_path` locate the
 build view and native products. The top-level `packages_path` always points
 to the original restored workspace. `plan_hit` indicates a cached target
@@ -610,8 +625,8 @@ can share storage, so physical space recovered may be smaller.
   with the same inputs and cache. If a digest differs, inspect the reported
   path and save any edits before moving it aside and retrying.
 - There is no automatic dependency eviction. Keep scratch paths outside
-  `graphs`, `sources`, `artifacts` and `CompilationCache.noindex`. Stop restores and builds
-  before manually clearing disposable directories.
+  `graphs`, `sources`, `artifacts`, `precompiled` and `CompilationCache.noindex`.
+  Stop restores and builds before manually clearing disposable directories.
 
 ## Development
 
@@ -625,6 +640,7 @@ mise exec -- cargo test --locked
 mise exec -- scripts/package.sh
 python3 scripts/benchmark_revisions.py
 python3 -B scripts/benchmark_precompiled.py
+python3 -B scripts/benchmark_precompiled.py --release-smoke
 ```
 
 Run `python3 tests/xcframework.py target/release/swiftdepot` on Apple Silicon

@@ -10,9 +10,10 @@ even if the first app later fails to compile.
 
 The apps can have different lockfiles. They need to agree on the
 library's Git commit, the commits it imports and the build environment.
-In a [two-app experiment](#what-waiting-costs), preparing the cache
-once cut the time for the next pair of builds from 53.22 to 32.92
-seconds. The first pair took longer, at 70.80 seconds.
+In a [two-app experiment](#what-waiting-costs), starting independent
+work early reduced the first fill from 74.05 to 71.80 seconds. The
+biggest savings came on later builds. With the libraries ready, both
+apps finished in 33.31 seconds, down from 53.70 for an ordinary build.
 
 Use one cache per trusted user and one scratch directory per worktree.
 Run the same command from each package directory with a [source build
@@ -29,25 +30,26 @@ prebuild command, background service or list of dependencies to maintain.
 Use this mode for repeated fresh builds. For a single build, preparing
 libraries can take longer than compiling everything together.
 
-## One producer, two consumers
+## A build can share work before its app is ready
 
-Imagine Reader uses Kit, which imports Leaf. Editor needs Kit and an
-unrelated library, Extra. Both apps target the same destination and use
-one cache with separate scratch directories.
+Imagine two apps use Kit, which imports Leaf. The second app also needs
+an unrelated library, Extra. A third app needs only Extra. All three use
+the same destination and cache, with separate scratch directories.
 
 ```text
-Reader                      Editor
-Claim Leaf and Kit          Find Leaf busy
-Build Leaf and Kit          Build Extra
-                            Publish Extra
-Publish Leaf and Kit -----> Verify Leaf and Kit
-Build Reader                Build Editor
+First app                Second app            Third app
+Claim Leaf and Kit       Find Kit busy
+Build Leaf and Kit       Build Extra
+                         Publish Extra ------> Verify Extra
+                         Wait                  Build app
+Publish Leaf and Kit --> Verify Leaf and Kit
+Build app                Build app
 ```
 
-Editor can finish Extra while Reader is compiling. A third client can
-use Extra immediately. Editor waits only if it runs out of ready work.
-If Reader exits early, Editor checks for each published result and
-takes over any unfinished work.
+The second app waits only if it runs out of ready work. The third can
+finish before the first two even start compiling their app code. If the
+first process exits early, the second checks for each published result
+and takes over any unfinished work.
 
 The unit of reuse is a **module**. The unit of scheduling is a **library
 product**. SwiftPM and Xcode can compile everything a product imports.
@@ -59,17 +61,19 @@ With no competition, SwiftDepot asks the native tool to build all missing
 libraries together. When some products are blocked, it builds the ready
 ones together, then checks for newly available products. A producer
 releases its claims together to help waiting clients pick up all its
-libraries in one pass. When all eligible entries exist, the app skips dependency
-compilation entirely. Verifying and copying libraries still takes time.
+libraries in one pass. When all eligible entries exist, the app skips
+compiling those libraries. Verifying and copying them still takes time.
 
 In a [simultaneous build](#what-waiting-costs) of two macOS apps, the
 first app needed 14 modules and the second needed 19. Five matched.
 The second app could build ten of its own modules while the first app
-was preparing the shared libraries. The last four needed shared code.
+was preparing the shared libraries. The other four belonged to products
+that needed shared code.
 The apps used **28 distinct archives for 33 library requests**. Seven
 other common names had different pinned inputs and stayed separate.
 
-In a separate build, we aligned just two repository revisions in a
+In an [earlier test](https://github.com/gabriel/swift-depot/blob/c1dc4bb1039e0eba4ac7723177219cc014bff977/docs/evaluation.md#concurrent-builds),
+we aligned just two repository revisions in a
 disposable copy of the second project. It reused 12 of its 19 libraries.
 A third project showed why the key includes imported commits. Its own
 library revision already matched, but a library it imported was different.
@@ -150,13 +154,13 @@ give the same key.
    build system orders the targets and uses previously verified libraries.
 5. **Publish.** SwiftDepot checks the workspace and lockfile, uses Apple's
    `libtool` to package each relocatable object as a static archive, and
-   adds the compiled Swift module. It hashes the slice, publishes the
-   directory by rename and releases the target lock.
-6. **Check again.** Repeat steps 3–5 while work is ready. When every
-   remaining product needs the same busy library, SwiftDepot waits for
-   the OS lock. With multiple blockers it checks just those locks every
-   50 milliseconds and retries when any one is free. A waiting client
-   holds no library claims, so clients cannot deadlock each other.
+   adds the compiled Swift module. It hashes each slice and publishes its
+   directory by rename. It then releases the batch's library locks together.
+6. **Check again.** Repeat steps 3–5 while work is ready. With one busy
+   key left, SwiftDepot waits for the OS lock. With multiple blockers it
+   checks just those locks every 50 milliseconds and retries when any one
+   is free. Waiting clients hold no library locks, so two clients cannot
+   deadlock by each keeping a key the other needs.
 7. **Consume.** A private build view exposes verified copies through SwiftPM
    binary targets. Native tools still build local code and unsupported
    targets, copy resources, run app scripts and link the executable. The
@@ -240,79 +244,97 @@ additional launch of the native build tool.
 
 ## Measurements
 
-We compared the ordinary SwiftDepot build and `--precompiled` on five
-private apps. Each project used its original lockfile and its own cache.
-We primed both build paths before collecting the pairs below.
-For each fresh build we kept the app checkout fixed and created a new
-scratch directory with no local build products. The times are medians
-in seconds, **default → precompiled**. Wins count pairs where using
-prepared libraries saved time.
+We compared ordinary builds with prepared libraries on five private
+apps. The comparison below measures the full feature. The
+[concurrent test](#what-waiting-costs) compares the two schedulers
+with `--precompiled` enabled on both.
+
+Each project used its original lockfile and its own cache. We primed
+both build paths, then gave each fresh build a new scratch directory
+with no local build products. Times are median seconds from
+**ordinary → prepared**. Wins count pairs where prepared libraries
+saved time.
 
 | App | Libraries | Fresh (s) | Time saved | Wins |
 | --- | --- | --- | --- | --- |
-| A | 14 | 15.05 → 11.32 | +24.8% | 8/8 |
-| B | 19 | 20.21 → 15.50 | +23.3% | 8/8 |
-| C | 16 | 42.69 → 25.51 | +40.3% | 8/8 |
-| D | 2 | 11.50 → 11.06 | +3.9% | 7/8 |
-| E | 17 | 23.78 → 17.43 | +26.7% | 8/8 |
+| A | 14 | 13.97 → 10.26 | +26.6% | 8/8 |
+| B | 19 | 21.77 → 16.86 | +22.6% | 8/8 |
+| C | 16 | 51.36 → 30.13 | +41.3% | 8/8 |
+| D | 2 | 12.88 → 12.12 | +5.9% | 7/8 |
+| E | 17 | 25.45 → 19.10 | +24.9% | 8/8 |
 
 A and B are macOS Xcode projects. C and D are macOS SwiftPM executables.
-E targets iOS Simulator. C used a separate Mac mini guest. Compare within
-a row. Each app had eight fresh pairs, six no-ops and six edits per mode.
-Prepared libraries saved time in **39 of 40** fresh pairs.
+E targets iOS Simulator. C used a separate Mac mini guest. Compare
+within a row. The harness checked 1,560 uses of the prepared archives
+and verified that no selected library was rebuilt. The first fresh
+pair for each app had the same set of defined Swift symbol names.
 
-The first build also pays to prepare the libraries. App A took 24.72
-seconds after the ordinary build had primed the source and compiler
-caches. At 3.73 seconds saved per fresh build, about three more fresh
-builds would recover the extra cost. That estimate depends on keeping
-the same commits and settings.
+Prepared libraries saved time in 39 of 40 fresh pairs. An edit in the
+same checkout is a different workload. Precompilation won only 9 of 30
+edit pairs and 12 of 30 no-op pairs. D saved less than a second on a
+fresh build, and all six of its edits and all six no-ops took longer.
+Keep an ordinary incremental build as the baseline for everyday editing.
 
-A developer editing a file in one checkout sees a different workload.
-Precompilation saved time in 16 of 30 edit pairs and 19 of 30 no-op pairs.
-For app D, with two eligible libraries, all six no-ops took longer.
-Keep the ordinary build for short-lived experiments. Measure the edit
-loop separately before making this a default.
-
-The [evaluation](evaluation.md#precompiled-libraries) includes setup costs,
-empty compiler caches, paired results and checks on the products. These
-measurements cover builds. The public fixture also runs its executables.
+The [evaluation](evaluation.md#precompiled-libraries) includes first-use
+costs, empty compiler caches and a [controlled wait](evaluation.md#first-fills)
+on each app. For A, holding one library for ten seconds left 13 others
+ready to build. The new scheduler cut total time from 33.48 to 24.26
+seconds. For D, the only product was blocked and both versions waited
+the entire ten seconds.
 
 ### What waiting costs
 
-We ran A and B together under four conditions and rotated the order
-over four rounds. We aligned their Xcode flags and kept the original
-pins. Each trial started with cached sources, an empty Xcode compiler
-cache and no local build products. The table shows medians. **Wait**
-adds up the two processes' time at library locks. **Both done** measures
-from the first start to the last exit, including the project wrappers.
-The default row uses the same executable without `--precompiled`.
-The separate row uses distinct `SWIFTDEPOT_BUILD_ENV` values. Both apps
-share Xcode's compiler cache in every row.
+We launched A and B together on one Mac with their original pins, matching
+Xcode settings and separate scratch directories. Each trial began with
+cached sources and an empty compiler cache shared by the two processes.
+We rotated six conditions through six rounds. **Both done** measures the
+time from the first start to the last exit, including both app wrappers.
+**Wait** adds up both clients' library lock waits. The values are medians.
 
-| Two concurrent builds | Published | Reused | Wait (s) | Both done (s) |
+| Two apps | Built | Reused | Wait (s) | Both done (s) |
 | --- | --- | --- | --- | --- |
-| Default build | — | — | 0.00 | 53.22 |
-| Separate libraries, empty | 33 | 0 | 0.00 | 68.74 |
-| Shared libraries, empty | 28 | 5 | 15.30 | 70.80 |
-| Shared libraries, prepared | 0 | 33 | 0.00 | 32.92 |
+| Ordinary build | — | — | — | 53.70 |
+| Separate keys | 33 | 0 | 0.00 | 70.10 |
+| First fill, #14 | 28 | 5 | 15.35 | 74.05 |
+| First fill, updated | 28 | 5 | 3.34 | 71.80 |
+| Prepared, #14 | 0 | 33 | 0.00 | 32.84 |
+| Prepared, updated | 0 | 33 | 0.00 | 33.31 |
 
-The first shared build avoided five duplicate compilations. It took
-33.0% more time than the default and 3.0% more than preparing separate
-libraries. Sharing beat separate preparation in one of four rounds.
-While a process waits for a shared library, its independent work can
-also be delayed.
+A needed 14 libraries and B needed 19. With a shared cache, both versions
+built 28 distinct libraries. With separate keys, the clients built all 33.
+An ordinary build compiles its dependencies as part of the app.
 
-With all 28 libraries ready, the two apps took **38.1% less time**
-than the default and finished sooner in all four rounds. These
-results depend on how much work the apps share and when it becomes available.
+On the first fill, B used to wait before starting any of its 14 missing
+libraries. In all six runs of the updated scheduler, Xcode scheduled ten
+of B's modules before A reported its libraries ready. B reused five from
+A and built the remaining four together.
 
-We counted Xcode's `SwiftDriver` actions for the selected libraries.
-The counts were stable across all four rounds. The default and separate
-builds scheduled 33 Swift driver actions each, the first shared build
-scheduled 28, and the prepared build scheduled zero. With `--precompiled`,
-all of those Swift actions ran before the respective app build started.
-The apps still compiled one small C file per library. Xcode can replay
-individual compiler jobs inside a driver action.
+```text
+B's first fill          Start library work    Libraries ready
+#14                          21.87 s               43.33 s
+Updated                       6.06 s               42.66 s
+```
+
+The numbers above are median times from launch. Starting early cut
+waiting by **78.2%**. The pair finished **3.0% sooner**, winning all six
+rounds. Two builds now compete for the same machine sooner, and B launches
+a second library build. A itself took 2.41 seconds longer at the median.
+
+The best return came on later builds. With all 28 libraries prepared,
+the updated pair took **38.0% less time** than the ordinary pair. It
+scheduled no Swift driver actions for those libraries. The first fill
+still took 18.10 seconds longer than the ordinary build.
+
+With the compiler cache already primed but no prepared libraries, the
+first-fill median moved from 38.78 to 38.15 seconds. Five of six pairs
+improved. We kept the slower run in the results.
+
+**Which app starts first matters.** When we waited for B to claim its
+batch before launching A, A had only four modules it could start early.
+A's wait fell from 21.21 to 12.21 seconds. B still finished last. The
+median for both apps rose from 66.21 to 66.85 seconds, and all six pairs
+took longer. The [full results](evaluation.md#concurrent-builds) include
+the per-app costs and test conditions.
 
 ## Reproduce the experiment
 
@@ -327,8 +349,9 @@ python3 -B scripts/benchmark_precompiled.py --release-smoke
 
 The [fixture](../scripts/benchmark_precompiled.py) creates local Git remotes.
 It deletes the producer's build directory and compiler cache, then runs a
-second executable with a different lockfile. The checks cover concurrent
-misses, an abandoned lock, a changed commit, a fork, a transitive API
+second executable with a different lockfile. In the concurrency test a
+third app must run with Extra while both other apps wait for Leaf. The
+checks also cover an abandoned lock, a changed commit, a fork, a transitive API
 change, compiler flags, a resource bundle, damage to a cached archive and
 a failing app. A separate Xcode project looks up a class solely by name.
 Each successful consumer must print the expected values.

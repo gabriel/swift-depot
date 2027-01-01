@@ -188,3 +188,31 @@ fn prebuilts_participate_in_inspection_recovery_and_shared_pruning() {
     fixture.inventory(&prune);
     assert!(!path.exists());
 }
+
+#[test]
+fn precompiled_store_is_separate_from_graph_pruning() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let report = report(&mut fixture.xcode("work", false));
+    let store = root.join("cache/precompiled");
+    fs::create_dir(&store).unwrap();
+    let archive = store.join("libExample.a");
+    fs::write(&archive, b"example").unwrap();
+    let inventory = fixture.inventory(&["inspect"]);
+    assert_eq!(inventory["precompiled_bytes"], 7);
+    let prune = fixture.inventory(&[
+        "prune",
+        "--graph",
+        report["graph_id"].as_str().unwrap(),
+        "--apply",
+    ]);
+    assert!(prune.get("precompiled_bytes").is_none());
+    assert_eq!(fs::read(&archive).unwrap(), b"example");
+    assert_eq!(fixture.inventory(&["inspect"])["logical_bytes"], 0);
+    fs::rename(&store, root.join("other")).unwrap();
+    symlink(root.join("other"), &store).unwrap();
+    fail(
+        &mut fixture.cache(&["inspect"]),
+        "expected a private cache directory",
+    );
+}

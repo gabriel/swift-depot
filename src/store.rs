@@ -23,8 +23,22 @@ pub fn run(command: &mut Command) -> Result<()> {
 }
 
 pub fn lock(path: &Path) -> Result<File> {
+    lock_with_wait(path, || {})
+}
+
+pub fn lock_with_wait(path: &Path, waiting: impl FnOnce()) -> Result<File> {
+    if let Ok(metadata) = path.symlink_metadata() {
+        ensure!(metadata.is_file(), "expected a regular lock file");
+    }
     let file = File::options().create(true).append(true).open(path)?;
-    file.lock()?;
+    match file.try_lock() {
+        Ok(()) => (),
+        Err(fs::TryLockError::WouldBlock) => {
+            waiting();
+            file.lock()?;
+        }
+        Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+    }
     Ok(file)
 }
 

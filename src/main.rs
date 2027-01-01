@@ -101,7 +101,7 @@ enum CacheStatus {
     MissingArtifacts,
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct PrebuiltTree {
     records: Vec<Prebuilt>,
@@ -188,11 +188,15 @@ impl Receipt {
     }
 
     fn verify_records(&self, graph: &Graph, dir: &Path) -> Result<()> {
+        self.verify_build_records(graph, dir, &[])
+    }
+
+    fn verify_build_records(&self, graph: &Graph, dir: &Path, binaries: &[Value]) -> Result<()> {
         ensure!(
             dir.symlink_metadata()?.is_dir() && dir.join("checkouts").symlink_metadata()?.is_dir(),
             "expected private package directories"
         );
-        let state = graph.read_state(dir)?;
+        let state = graph.read_build_state(dir, binaries)?;
         ensure!(
             state.artifacts == self.artifacts
                 && state.local_dependencies == self.local_dependencies
@@ -271,7 +275,11 @@ impl Args {
             .context("--scratch is required for restores")?;
         fs::create_dir_all(scratch)?;
         let scratch = scratch.canonicalize()?;
-        for subdir in ["graphs", "sources", "artifacts"] {
+        for subdir in ["graphs", "sources", "artifacts"].into_iter().chain(
+            build
+                .filter(|b| b.precompiled)
+                .map(|_| build::precompiled::STORE),
+        ) {
             let path = self.cache.join(subdir);
             fs::create_dir_all(&path)?;
             ensure!(
@@ -344,7 +352,11 @@ impl Args {
                 return Ok(None);
             };
             graph.unchanged()?;
-            let stats = build.run(&self.cache, &destination, &graph.pins, false)?;
+            let stats = if build.precompiled && !graph.pins.is_empty() {
+                build::precompiled::run(build, &self.cache, &destination, graph, receipt, &checks)?
+            } else {
+                build.run(&self.cache, &destination, &graph.pins, false, None)?
+            };
             receipt.verify_records(graph, &destination)?;
             Ok(Some(stats))
         };
@@ -364,7 +376,9 @@ impl Args {
         // Compile a new graph at its final path. Native tools embed absolute
         // locations. Never rename a built tree or take ownership of an
         // existing directory. TempDir removes only our new tree on error.
-        let combined = build.filter(|_| writer.is_some() && !existing);
+        // Dependency-first builds need a validated graph before the app
+        // starts. Release the graph writer before taking any artifact locks.
+        let combined = build.filter(|b| writer.is_some() && !existing && !b.precompiled);
         let staging = if combined.is_some() {
             tempfile::Builder::new()
                 .prefix(&graph.id)
@@ -423,7 +437,7 @@ impl Args {
                 if let Some(build) = combined {
                     eprintln!("swiftdepot: validating graph during native build");
                     graph.unchanged()?;
-                    stats.build = Some(build.run(&self.cache, dir, &graph.pins, true)?);
+                    stats.build = Some(build.run(&self.cache, dir, &graph.pins, true, None)?);
                 } else {
                     eprintln!("swiftdepot: validating graph with the native resolver");
                     timing.native_resolution.measure(|| input.resolve(dir))?;

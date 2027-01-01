@@ -73,6 +73,8 @@ struct Inventory {
     prunable_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     compiler_cache_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    precompiled_bytes: Option<u64>,
 }
 
 fn valid_id(name: &str) -> bool {
@@ -241,17 +243,18 @@ impl Inventory {
                 prunable_bytes += object.logical_bytes;
             }
         }
-        // The compiler manages its own store. Report it separately on
-        // inspection, never include it in the dependency prune plan.
-        let compiler = cache.join("CompilationCache.noindex");
-        let compiler_cache_bytes = if operation == "inspect" && compiler.try_exists()? {
+        // Compiler results and reusable libraries can serve future graphs.
+        // Report both separately, outside the graph-based pruning plan.
+        let additional = |name: &str| -> Result<Option<u64>> {
+            let path = cache.join(name);
+            if operation != "inspect" || !path.try_exists()? {
+                return Ok(None);
+            }
             ensure!(
-                compiler.symlink_metadata()?.is_dir(),
-                "expected a private compiler cache directory"
+                path.symlink_metadata()?.is_dir(),
+                "expected a private cache directory"
             );
-            Some(logical_size(&compiler)?)
-        } else {
-            None
+            Ok(Some(logical_size(&path)?))
         };
         Ok(Self {
             schema_version: 1,
@@ -261,7 +264,8 @@ impl Inventory {
             artifacts,
             logical_bytes,
             prunable_bytes,
-            compiler_cache_bytes,
+            compiler_cache_bytes: additional("CompilationCache.noindex")?,
+            precompiled_bytes: additional(crate::build::precompiled::STORE)?,
         })
     }
 
@@ -330,6 +334,9 @@ impl Inventory {
         );
         if let Some(bytes) = self.compiler_cache_bytes {
             println!("Compiler cache: {bytes} additional logical bytes (managed by Xcode)");
+        }
+        if let Some(bytes) = self.precompiled_bytes {
+            println!("Precompiled libraries: {bytes} additional logical bytes");
         }
         for graph in &self.graphs {
             println!(

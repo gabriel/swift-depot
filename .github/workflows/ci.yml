@@ -13,7 +13,7 @@ jobs:
   check:
     name: Test and package on Apple Silicon
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -38,6 +38,12 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: scripts/package.sh
+      - name: Share precompiled libraries across consumers and runtime-only projects
+        run: |
+          stage="$(mktemp -d)"
+          tar -xzf target/dist/*.tar.gz -C "$stage" swiftdepot
+          python3 -B scripts/benchmark_precompiled.py --binary "$stage/swiftdepot"
+          python3 -B scripts/benchmark_precompiled.py --binary "$stage/swiftdepot" --release-smoke
       - name: Restore locked packages and build a binary workspace with the archived CLI
         run: |
           stage="$(mktemp -d)"

@@ -392,3 +392,75 @@ fn combined_repair_still_compares_with_the_original_receipt() {
     assert_eq!(warm["stats"]["build"]["combined_resolution"], false);
     assert_eq!(warm["fingerprint"], first["fingerprint"]);
 }
+
+#[test]
+fn precompiled_preserves_native_builds_for_unsupported_configurations() {
+    let fixture = Fixture::new();
+    let before = fs::read(&fixture.lock).unwrap();
+    let report1 = report(fixture.build("scratch", &["--precompiled"]).args([
+        "--",
+        "-configuration",
+        "Custom",
+        "-destination",
+        "platform=macOS,arch=arm64",
+    ]));
+    let stats = &report1["stats"];
+    assert_eq!(stats["native_resolution"], true);
+    let build = &stats["build"];
+    assert_eq!(build["combined_resolution"], false);
+    assert_eq!(build["precompiled"]["fallback"], "source");
+    assert_eq!(build["precompiled"]["published"], json!([]));
+    assert_eq!(build["precompiled"]["linked"], json!([]));
+    assert_eq!(
+        report1["packages_path"],
+        build["precompiled"]["workspace_path"]
+    );
+    let calls = fixture.builds();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].iter().any(|a| a == "Custom"));
+    assert!(!calls[0].iter().any(|a| a.contains("SWIFT_INCLUDE_PATHS")));
+    assert_eq!(fs::read(&fixture.lock).unwrap(), before);
+    let restore = report(&mut fixture.xcode("other", true));
+    assert_eq!(report1["fingerprint"], restore["fingerprint"]);
+}
+
+#[test]
+fn precompiled_keeps_requested_intel_and_universal_builds_on_the_source_path() {
+    let fixture = Fixture::new();
+    for arch in ["ARCHS=x86_64", "ARCHS=arm64 x86_64"] {
+        let result = report(fixture.build("scratch", &["--precompiled"]).args([
+            "--",
+            "-configuration",
+            "Release",
+            "-destination",
+            "generic/platform=macOS",
+            arch,
+        ]));
+        let stats = &result["stats"]["build"]["precompiled"];
+        assert_eq!(stats["fallback"], "source");
+        assert_eq!(stats["workspace_path"], result["packages_path"]);
+        let calls = fixture.builds();
+        let settings = calls
+            .last()
+            .unwrap()
+            .iter()
+            .filter(|arg| arg.starts_with("ARCHS="))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(settings, [arch]);
+    }
+}
+
+#[test]
+fn precompiled_rejects_unsafe_scratch_and_conflicting_engines() {
+    let fixture = Fixture::new();
+    fail(
+        &mut fixture.build("cache/precompiled/work", &["--precompiled"]),
+        "scratch cannot be inside the precompiled store",
+    );
+    fail(
+        &mut fixture.build("different", &["--precompiled", "--swiftpm-compiler-cache"]),
+        "cannot be used with",
+    );
+    assert!(!fixture.root.path().join("builds").exists());
+}

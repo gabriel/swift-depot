@@ -39,6 +39,10 @@ fn normal(path: &Path) -> bool {
 }
 
 impl Prebuilt {
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
     fn validate(&self, root: &Path, pins: &[Pin]) -> Result<()> {
         let pin = pins
             .iter()

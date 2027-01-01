@@ -35,22 +35,18 @@ pub(super) fn arguments(input: &Input) -> Result<Vec<OsString>> {
     Ok(args)
 }
 
-// Only the static object and Swift module leave this disposable workspace.
-// Indexing it and compiling shaders for a bundle that the consumer creates
-// again both waste work. Keep explicit overrides and the real build intact.
+// Xcode's Swift cache distinguishes indexed and unindexed compilations.
+// Keep the caller's indexing mode so a warm ordinary build seeds this one.
+// Only the consumer needs to compile shaders for its resource bundle.
 fn library_only(args: &mut Vec<OsString>, xcode: bool) {
     if xcode {
-        for (setting, value) in [
-            ("COMPILER_INDEX_STORE_ENABLE", "NO"),
-            ("EXCLUDED_SOURCE_FILE_NAMES", "$(inherited) *.metal"),
-        ] {
-            if !args
-                .iter()
-                .any(|a| a.as_encoded_bytes().starts_with(setting.as_bytes()))
-                && std::env::var_os(setting).is_none()
-            {
-                args.push(format!("{setting}={value}").into());
-            }
+        let setting = "EXCLUDED_SOURCE_FILE_NAMES";
+        if !args
+            .iter()
+            .any(|a| a.as_encoded_bytes().starts_with(setting.as_bytes()))
+            && std::env::var_os(setting).is_none()
+        {
+            args.push(format!("{setting}=$(inherited) *.metal").into());
         }
     } else if !args
         .iter()
@@ -230,6 +226,13 @@ mod tests {
 
     #[test]
     fn temporary_build_respects_explicit_index_and_source_settings() {
+        let mut xcode = vec![];
+        library_only(&mut xcode, true);
+        assert!(
+            !xcode
+                .iter()
+                .any(|arg| option(arg) == b"COMPILER_INDEX_STORE_ENABLE")
+        );
         let original = [
             "COMPILER_INDEX_STORE_ENABLE=YES",
             "EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*]=other.swift",

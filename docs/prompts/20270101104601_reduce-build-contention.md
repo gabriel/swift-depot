@@ -27,3 +27,7 @@
 ## Follow-up prompt for GPT-6 Luna
 
 > In GPT-6 Luna, monitor the updated PR #16 on codex/reduce-build-contention after the Xcode job-limit key fix. Verify the signed Xcode and SwiftPM second consumer reuses Kit and Leaf with a different job limit, check the rest of the Apple Silicon workflow, and report the final SHA and run URL. Diagnose and fix any failures, run focused tests and push the fix, then monitor again. Coordinate before editing measured code or running local tests. Keep all correctness checks intact. Do not change app checkouts or benchmark data, merge, release or delegate.
+
+## Follow-up prompt for GPT-6 Luna
+
+> In GPT-6 Luna, monitor the updated head of gabriel/swift-depot PR #16 on codex/reduce-build-contention after the Xcode indexing correction. Check the signed fixtures, cross-project reuse and all other required checks. Report the final SHA and run URL. Diagnose and fix failures, run focused tests and push the fix, then monitor again. Coordinate before editing measured code or running local tests as the five-app benchmark is active. Keep all correctness checks. Do not change app checkouts or benchmark data, merge, release or delegate.

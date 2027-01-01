@@ -170,10 +170,10 @@ in the library key.
 4. **Compile.** A temporary package requests the ready products. It uses
    the same lockfile, including branch and revision overrides. The native
    build system orders the targets and uses previously verified libraries.
-   SwiftDepot asks the temporary build to skip indexing. For Xcode it
-   also excludes Metal shader sources from that temporary build. The app
-   keeps its own indexing settings and compiles the shaders for its bundle.
-   Explicit caller settings take precedence.
+   The temporary Xcode build keeps the caller's indexing settings so it
+   can reuse compiler entries from ordinary builds. It skips Metal shaders
+   because the app compiles them for its own bundle. The temporary SwiftPM
+   build skips indexing by default. Explicit caller settings take precedence.
 5. **Publish.** SwiftDepot checks the workspace and lockfile, uses Apple's
    `libtool` to package each relocatable object as a static archive, and
    adds the compiled Swift module. It hashes each slice and publishes its

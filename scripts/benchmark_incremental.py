@@ -8,7 +8,14 @@ import statistics
 import tempfile
 from pathlib import Path
 
-from benchmark import check_revisions, depot_args, environment, fixture, run
+from benchmark import (
+    check_revisions,
+    child_cpu_seconds,
+    depot_args,
+    environment,
+    fixture,
+    run,
+)
 
 
 def compare(root, args):
@@ -44,7 +51,9 @@ def compare(root, args):
         flags = ["--offline"]
         if name == "incremental":
             flags.append("--incremental")
+        start = child_cpu_seconds()
         elapsed, report = restore(name, *flags)
+        cpu = [child_cpu_seconds() - start]
         stats = report["stats"]
         # Each pin plus the empty artifacts directory has a tree digest.
         hits = args.pins + 1 if name == "incremental" and not prime else 0
@@ -58,17 +67,20 @@ def compare(root, args):
             raise SystemExit(f"Unexpected {name} replay: {report}")
         row = [stats["timings_us"]["toolchain"] / 1000, elapsed * 1000]
         if args.build:
+            start = child_cpu_seconds()
             compile_time, _ = run(build, client, env)
+            cpu.append(child_cpu_seconds() - start)
             row.extend([compile_time * 1000, (elapsed + compile_time) * 1000])
             _, stdout = run([executable], client, env)
             if stdout.strip() != str(expected):
                 raise SystemExit("Unexpected output from the rebuilt client")
         check_revisions(packages, client, original, args.pins)
-        return row
+        return row + [seconds * 1000 for seconds in cpu]
 
     for name in tools:
         trial(name, 0, prime=True)
-    print("Milliseconds: toolchain / restore" + (" / build / restore + build" if args.build else ""))
+    columns = "toolchain / restore" + (" / build / restore + build" if args.build else "")
+    print(f"{columns} / restore CPU" + (" / build CPU" if args.build else "") + " (ms)")
     # Cover every position and predecessor in six rounds with a baseline.
     orders = list(itertools.permutations(tools))
     value = 0

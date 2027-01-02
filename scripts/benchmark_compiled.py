@@ -12,7 +12,14 @@ import tempfile
 import time
 from pathlib import Path
 
-from benchmark import MANIFEST, check_revisions, child_cpu_seconds, environment, fixture, run
+from benchmark import (
+    MANIFEST,
+    check_revisions,
+    child_cpu_seconds,
+    environment,
+    fixture,
+    run,
+)
 
 
 def check_module_maps(root, binary, cache, env):
@@ -79,11 +86,14 @@ def compare(root, args):
     untouched = None
     fingerprint = None
 
-    def trial(mode, kind, n, expected, *settings, reuse=None, outputs=None):
+    def trial(mode, kind, n, expected, *settings, reuse=None, outputs=None, incremental=True):
         nonlocal fingerprint, untouched
         # Change both the scratch and DerivedData paths on every fresh build.
         folder = root / f"{mode}-{reuse if reuse is not None else n}"
-        cmd = [binary, "--cache", cache, "--scratch", folder, "--incremental", "--json-stats"]
+        cmd = [binary, "--cache", cache, "--scratch", folder]
+        if incremental:
+            cmd.append("--incremental")
+        cmd.append("--json-stats")
         if kind != "prime":
             cmd.append("--offline")
         cmd.append("build")
@@ -117,15 +127,16 @@ def compare(root, args):
             raise SystemExit(f"Unexpected graph or build state: {report}")
         derived = outputs or packages.with_suffix(".DerivedData")
         repaired = stats["build"].get("replayed_inputs", 0)
-        if "replayed_inputs" in stats["build"] and (mode != "on" or outputs is not None or kind == "edit"):
+        eligible = incremental and mode == "on" and outputs is None and kind != "edit"
+        if "replayed_inputs" in stats["build"] and not eligible:
             raise SystemExit("Unexpected driver record correction")
-        if mode == "on" and ((kind == "fresh" and n == args.runs) or kind == "replay"):
+        if eligible and ((kind == "fresh" and n == args.runs) or kind == "replay"):
             count = args.pins * args.files + 3
             print(f"Corrected {repaired}/{count} replayed Swift inputs", flush=True)
             if kind == "fresh" and repaired == count:
                 (obj,) = derived.rglob("Unrelated.o")
                 untouched = (obj, obj.stat().st_mtime_ns)
-        if kind == "edit" and mode == "on" and untouched and expected == 1:
+        if incremental and kind == "edit" and mode == "on" and untouched and expected == 1:
             obj, timestamp = untouched
             if obj.stat().st_mtime_ns != timestamp:
                 raise SystemExit("A body-only edit rebuilt an unrelated Swift file after full replay")
@@ -169,9 +180,14 @@ def compare(root, args):
         print(f"fresh median cache={mode} {statistics.median(times):.3f}s", flush=True)
     # Keep a separate fully replayed workspace for the caller test.
     trial("on", "replay", "caller", 0)
+    if args.probe_paths:
+        # Keep compiler caching on and omit --incremental for a control.
+        trial("on", "fresh", "strict", 0, incremental=False)
     helper.write_text("func value() -> Int { 1 }\n")
     for mode in samples:
         trial(mode, "edit", args.runs, 1)
+    if args.probe_paths:
+        trial("on", "edit", "strict", 1, incremental=False)
     # The first edit must also be able to invalidate a caller, before
     # any local compile in this workspace can refresh the graph.
     helper.write_text("func value(result: Int = 2) -> Int { result }\n")
@@ -212,7 +228,7 @@ if __name__ == "__main__":
     parser.add_argument("--files", type=int, default=20)
     parser.add_argument("--runs", type=int, default=4)
     parser.add_argument("--probe-paths", action="store_true",
-                        help="Check compiler settings and vary package and output paths separately")
+                        help="Check full verification, compiler settings and package and output paths")
     options = parser.parse_args()
     if min(options.runs, options.pins, options.files) < 1 or not options.binary.is_file():
         parser.error("Provide a built binary and positive counts")

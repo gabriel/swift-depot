@@ -36,8 +36,13 @@ present. The shorter Release check disables SwiftDepot's compiler cache
 and exercises SwiftPM's default product selection. It checks the resulting
 executables with `lipo`. Xcode 26 can request both Mac architectures by
 default in Release. The precompiled path selects arm64 for both phases.
-The fixture prints the number of temporary library builds and the lock wait for each client. It measures child CPU time once across the whole contention check, including the lock holder, both clients, the reader and their verification commands.
-The second client sets a different native job limit and must still reuse both libraries.
+The fixture prints the number of temporary library builds and the lock
+wait for each client. For a single build, `cpu` covers the command through
+exit. During the contention check, the process-wide CPU counter covers
+the lock holder, both clients, the reader and their verification commands
+once as a group. This avoids counting a sibling's CPU time twice.
+The second client sets a different native job limit and must still reuse
+both libraries.
 The replay also checks that an explicit arm64 request and an implicit one
 share the same libraries.
 
@@ -186,6 +191,15 @@ change in the other scheduled two actions. Both programs printed the
 expected results. The test logs wall time, child CPU seconds and the
 number of SwiftCompile batch headers.
 
+With `--probe-paths`, the `strict` control leaves compiler caching on
+and omits `--incremental`. It checks that SwiftDepot leaves the driver
+record alone both on replay and after the first body edit. On Xcode
+27.3 the control and the corrected workspace each reported 16 of 16
+hits on the fresh build. The first body edit then scheduled three
+SwiftCompile actions in the control and one with the correction.
+Both executables printed the new value. This small example tests
+invalidation and counts work. The timings above come from the apps.
+
 ##### A return value as the first edit
 
 Adding a declaration can invalidate other sources. In a separate
@@ -197,12 +211,19 @@ Both versions used the same prepared dependencies.
 
 | App | Time (s) | Wins | CPU (s) | Swift inputs | Swift actions | Observed Swift processes |
 | --- | --- | --- | --- | --- | --- | --- |
+| A | 15.59 → 11.13 | 5/6 | 38.5 → 13.3 | 35 → 1 | 10 → 1 | 11 → 2 |
 | B | 23.95 → 13.85 | 6/6 | 60.8 → 16.6 | 73 → 1 | 10 → 1 | 12 → 2 |
 | E | 26.07 → 14.64 | 6/6 | 86.2 → 17.6 | 276 → 1 | 12 → 1 | 13 → 2 |
 
-We excluded the return-value series for A from the timing table.
-The drive filled while linking the final round. All five earlier pairs
-scheduled 35 → 1 Swift inputs. This affected only the additional probe.
+The new build scheduled **one Swift input** in all 18 pairs. It used
+less child CPU in every pair and finished sooner in 17. One edit for
+A took 34.64 seconds on #16 and 24.98 seconds on #15. Both runs are
+included in the medians.
+
+The startup volume filled during the last link of an earlier attempt
+at this additional probe for A. We excluded that series, restarted
+both primers on the original volume and ran all six rounds again.
+The five-app comparison had already finished.
 
 ##### Ordinary builds with incremental verification
 
@@ -317,6 +338,14 @@ build, publish every selected library and build the consumer.
 | D | 22.96 → 20.67 | +10.0% | 4/4 | 72.1 → 62.5 | +13.4% |
 | E | 41.43 → 41.94 | -1.2% | 1/4 | 84.9 → 85.5 | -0.7% |
 
+A's first four fills all took longer on #16. Most of the difference
+was in the final app build (15.69 → 19.69 seconds). We repeated the
+comparison at a different time, reversing the starting order and
+requiring the same 14 libraries and 310 Swift inputs. Across eight new
+pairs the whole fill took 31.03 → 30.50 seconds. #16 finished sooner in
+five. The final app build took 15.75 → 15.85 seconds. These two series
+give no clear direction for a solo fill.
+
 For the controlled wait, we restored the plan and held all keys in
 its first product, sorted by package identity and product name. Ten
 seconds after the first build or wait message we supplied the verified
@@ -374,6 +403,16 @@ all six trials. We saw fewer Swift frontends in five pairs and fewer
 Clang module cache misses in all six. Wall time and CPU time each
 improved in three pairs. The median paired change was 0.15 seconds
 slower. The first series showed no consistent elapsed-time benefit.
+
+We repeated the comparison in the opposite starting order at a
+different time. The one-minute load average at launch had a median
+of 38.9 in the first series and 28.0 in the repeat on this ten-core
+Mac. In six new pairs the median wall time went from 81.57 to 81.36
+seconds, with four wins. Child CPU time fell from 415.42 to 405.09
+seconds and observed Swift frontends fell from 724.5 to 692.5.
+Both fell in every new pair. Across the two series, the more reliable
+effect was fewer Swift processes (11 of 12 pairs). The automatic
+limit improved elapsed time in seven of 12 pairs.
 
 ##### What the compiler did
 
@@ -503,7 +542,9 @@ The first two clients have different names, lockfiles and graph IDs. The
 second adds an unrelated dependency. Both use a Swift library called Kit,
 a C target in the same repository and a separate Swift dependency called
 Leaf. Every build uses new private directories. Each backend starts with
-an empty compiler store. The last two builds use offline restores.
+an empty compiler store. The last two builds use offline restores. The
+script prints elapsed seconds and child CPU seconds for each build,
+excluding the checks that run the resulting program.
 
 On an M2 Pro running Xcode 27.3 and Swift 6.4.4, the following counts were
 reported for the **Kit repository alone**. Xcode counts the C compilation
@@ -716,8 +757,9 @@ Each restore runs offline in a new process. The script checks the original
 graph ID, fingerprint, revisions, lockfile, package path and reuse counters.
 With `--build` it runs `swift build --force-resolved-versions` directly on
 the restored path. It runs the client outside the timed interval to check
-the result, including after each edit to `main.swift`. CI checks the behavior
-without imposing a timing threshold.
+the result, including after each edit to `main.swift`. The last columns
+show child CPU milliseconds for the restore and, with `--build`, the
+native build. CI checks the behavior without imposing a timing threshold.
 
 ### SwiftPM comparison
 
@@ -803,6 +845,8 @@ failure, a linked state file, a bad checksum or mismatched pins.
 
 Use the current release build to reproduce the following experiments. The
 benchmark prints wall times in seconds and stage medians in milliseconds.
+With `--worktrees`, compare the longest lock wait with the elapsed time
+and total child CPU seconds across all simultaneous restores.
 Each individual CLI report uses `stats.elapsed_ms` and `stats.timings_us`.
 
 ```sh

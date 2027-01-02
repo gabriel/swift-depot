@@ -360,6 +360,12 @@ descendant processes every 100 ms, which can miss short-lived jobs.
 Child CPU time sums user and system seconds. The [evaluation](evaluation.md#paired-build-results)
 includes a separate comparison with the library feature turned off.
 
+Adding a declaration can affect other files. When the first edit
+[changed only a return value](evaluation.md#a-return-value-as-the-first-edit),
+the new build scheduled one Swift file in all 18 Xcode pairs. Median wall time
+fell from 15.59 to 11.13 seconds for A, 23.95 to 13.85 for B and
+26.07 to 14.64 for E.
+
 ### What waiting costs
 
 A and B make 33 library requests. Five have matching pinned inputs and
@@ -397,6 +403,11 @@ On an empty store, waiting less did not always mean finishing sooner.
 When B claimed the shared libraries first, A waited longer to combine
 two small library builds. This eliminated one native build in every
 round. The median time until both apps finished fell by 0.93 seconds.
+In a separate experiment we changed only the automatic job limit.
+Across two six-round series, limiting the overlapping library build
+reduced the observed Swift frontend count in 11 of 12 pairs. Both
+apps finished sooner in seven pairs. Use the limit to reduce
+competition for CPU time. A faster first build depends on the workload.
 
 ### Does preparing libraries pay for itself?
 
@@ -451,7 +462,9 @@ function after a complete replay. On affected Xcode versions, a
 corrected record should leave an unrelated object untouched.
 In a second fresh workspace the first edit changes the function
 signature and must rebuild the caller. Both executables must print
-the new value. Compare `cpu` with wall time and
+the new value. With `--probe-paths`, the `strict` control checks
+the same body edit without opting into `--incremental`.
+Compare `cpu` with wall time and
 `swift_compile_actions` with the cache hits. One logged action can
 cover several input files and need no compiler process on a hit.
 

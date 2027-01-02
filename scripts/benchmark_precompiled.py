@@ -61,7 +61,7 @@ sys.stdin.read()
             if owner.stdout.readline().strip() != "locked":
                 raise SystemExit("Could not lock a shared dependency")
             try:
-                jobs = [pool.submit(build, f"race {i}", project, None, offline=True, log=logs[i])
+                jobs = [pool.submit(build, f"race {i}", project, None, offline=True, log=logs[i], grouped=True)
                         for i, project in enumerate([first, second])]
                 deadline = time.monotonic() + 120
                 waiting = "swiftdepot: waiting for Leaf from another build"
@@ -81,7 +81,7 @@ sys.stdin.read()
                         fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 # A record on disk is only useful if another project can
                 # consume it before either producer finishes building its app.
-                read = build("reader", reader, ["Extra"])
+                read = build("reader", reader, ["Extra"], grouped=True)
                 if (owner.poll() is not None or any(job.done() for job in jobs)
                         or read["contended"] or read["dependency_build_ms"]):
                     raise SystemExit("Reader must reuse Extra while both clients still wait on Leaf")
@@ -132,7 +132,7 @@ def project_consumer(root, binary, first, env, release):
     args += ["xcode", project, "--scheme", "Client", "--", "-derivedDataPath", derived]
     args += ["-configuration", "Release"] if release else ["ARCHS=arm64"]
     args += ["-destination", "platform=macOS,arch=arm64", "CODE_SIGNING_ALLOWED=NO"]
-    result = subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, timeout=300)
+    result = subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, timeout=300, check=False)
     if result.returncode:
         raise SystemExit(f"Project build failed\n{result.stderr[-2400:]}")
     stats = json.loads(result.stdout)["stats"]["build"]["precompiled"]
@@ -154,7 +154,7 @@ def compare(root, binary, backend, clients, reader, env, release):
     ids = {}
 
     def build(label, project, want, *, learn=(), value="41", alternate=False, offline=False,
-              scratch=None, log=None, broken=False):
+              scratch=None, log=None, broken=False, grouped=False):
         name = project.name
         lock = (project / "Package.resolved").read_bytes()
         scratch = scratch or root / f"{backend} {label}"
@@ -180,13 +180,16 @@ def compare(root, binary, backend, clients, reader, env, release):
         if label == "second":
             # A smaller job budget must still reuse the first client's libraries.
             args += ["-jobs" if xcode else "--jobs", "2"]
-        start = time.perf_counter()
         log = log or root / f"{backend} {label}.log"
         with log.open("w") as stream:
+            # The reader and both racers share the group counter in simultaneous().
+            cpu_start = None if grouped else child_cpu_seconds()
+            start = time.perf_counter()
             result = subprocess.run(args, cwd=project, env=env, stdout=subprocess.PIPE,
-                                    stderr=stream, text=True, timeout=300)
+                                    stderr=stream, text=True, timeout=300, check=False)
+            seconds = time.perf_counter() - start
+            cpu = f"  cpu={child_cpu_seconds() - cpu_start:.3f}s" if cpu_start is not None else ""
         diagnostics = log.read_text(errors="replace")
-        seconds = time.perf_counter() - start
         if (project / "Package.resolved").read_bytes() != lock:
             raise SystemExit("Changed lockfile")
         notes = "\n".join(line[:500] for line in diagnostics.splitlines()
@@ -204,7 +207,7 @@ def compare(root, binary, backend, clients, reader, env, release):
         hits = details["reused"]
         print(f"{backend} {label}: {seconds:.3f}s  reused={hits}  published={details['published']}"
               f"  joined={details['joined']}  library_builds={len(details['batches'])}"
-              f"  wait_ms={details['wait_ms']}", flush=True)
+              f"  wait_ms={details['wait_ms']}{cpu}", flush=True)
         if details.get("fallback") or (want is not None and (
                 set(hits) != set(want) or set(details["published"]) != set(learn))):
             raise SystemExit(f"Unexpected artifact selection: {details}\n{notes}")

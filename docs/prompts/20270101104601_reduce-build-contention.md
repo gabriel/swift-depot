@@ -39,3 +39,11 @@
 ## Follow-up prompt for GPT-6 Luna
 
 > In GPT-6 Luna, monitor the updated PR #16 on codex/reduce-build-contention after the benchmark and documentation changes. Verify all signed Apple Silicon checks, including the independent signature test and CPU counters. Diagnose and fix failures, run focused tests, push any necessary fix and monitor each updated head. Coordinate before editing files or running local tests because the Mac startup disk is full. Report only a failure, a blocker or the final SHA, run URL and results. Do not edit app checkouts or measurement data, merge, release or delegate.
+
+## User follow-up about temporary disk space
+
+> Leave those folders alone and use task-owned space only
+
+## Follow-up prompt for GPT-6 Luna
+
+> In GPT-6 Luna, monitor the updated head of gabriel/swift-depot PR #16 on codex/reduce-build-contention. Check every Apple Silicon step including the signed archived CLI, the strict --probe-paths opt-out, CPU counters, both reader fixtures and the XCFramework tests. Diagnose and fix any failures, run focused tests, commit and push any necessary fix and monitor each new head. Coordinate with me before local changes or tests. Leave app checkouts, storage settings and measurement files alone. Report only a blocker, a failure or the final SHA, run URL and results. Do not merge, release or delegate.

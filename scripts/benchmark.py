@@ -134,9 +134,12 @@ def concurrent(root, client, remotes, binary, options):
 
     commands = [prepare(i) for i in range(options.worktrees)]
     with ThreadPoolExecutor(max_workers=options.worktrees) as pool:
+        # RUSAGE_CHILDREN is process-wide. Count the whole group once.
+        cpu_start = child_cpu_seconds()
         start = time.perf_counter()
         results = list(pool.map(lambda command: run(*command), commands))
         elapsed = time.perf_counter() - start
+        cpu = child_cpu_seconds() - cpu_start
     reports = [json.loads(stdout) for _, stdout in results]
     if (
         len({r["fingerprint"] for r in reports}) != 1
@@ -145,7 +148,7 @@ def concurrent(root, client, remotes, binary, options):
         or sum(r["stats"]["native_resolution"] for r in reports) != 1
     ):
         raise SystemExit("Concurrent worktrees did not share a single validated fill")
-    return elapsed, [r["stats"]["timings_us"] for r in reports]
+    return elapsed, cpu, [r["stats"]["timings_us"] for r in reports]
 
 
 def check_revisions(path, client, original, pins):
@@ -219,6 +222,7 @@ def main():
         samples = {name: [] for name in tools}
         profiles = [[], [], []]
         races = []
+        race_cpu = []
         waits = []
         print("Seconds: first restore / fresh scratch / same scratch", flush=True)
         for i in range(args.runs):
@@ -237,15 +241,16 @@ def main():
                 samples[name].append(row)
                 print(name, i + 1, *(f"{v:.3f}" for v in row), flush=True)
             if args.worktrees > 1:
-                elapsed, timings = concurrent(
+                elapsed, cpu, timings = concurrent(
                     trial / "race", client, remotes, tools["SwiftDepot"], args
                 )
                 races.append(elapsed)
+                race_cpu.append(cpu)
                 waits.append(max(row["lock_wait"] for row in timings) / 1_000_000)
                 print(
                     "Concurrent",
                     i + 1,
-                    f"{elapsed:.3f} s, longest lock wait {waits[-1]:.3f} s",
+                    f"{elapsed:.3f} s, longest lock wait {waits[-1]:.3f} s, cpu={cpu:.3f}s",
                     flush=True,
                 )
             shutil.rmtree(trial)
@@ -259,7 +264,8 @@ def main():
         if races:
             print(
                 f"{args.worktrees} worktrees: median wall {statistics.median(races):.3f} s, "
-                f"median longest lock wait {statistics.median(waits):.3f} s"
+                f"median longest lock wait {statistics.median(waits):.3f} s, "
+                f"median child CPU {statistics.median(race_cpu):.3f} s"
             )
 
 

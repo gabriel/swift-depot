@@ -10,7 +10,14 @@ import tempfile
 import time
 from pathlib import Path
 
-from benchmark import MANIFEST, ORIGIN, check_revisions, environment, run
+from benchmark import (
+    MANIFEST,
+    ORIGIN,
+    check_revisions,
+    child_cpu_seconds,
+    environment,
+    run,
+)
 
 
 def libraries(root, env, *, resources=False):
@@ -206,9 +213,11 @@ def compare(root, binary, backend, clients, env, require_hits, explain):
             command += ["--swiftpm-compiler-cache", "package", ".", "--", "--product", client.name]
             if alternate:
                 command += ["-Xswiftc", "-DALTERNATE"]
+        cpu_start = child_cpu_seconds()
         start = time.perf_counter()
-        process = subprocess.run(command, cwd=client, env=env, capture_output=True, text=True)
+        process = subprocess.run(command, cwd=client, env=env, capture_output=True, text=True, check=False)
         elapsed = time.perf_counter() - start
+        cpu = child_cpu_seconds() - cpu_start
         if process.returncode:
             raise SystemExit(process.stderr[-5000:])
         report = json.loads(process.stdout)
@@ -245,7 +254,7 @@ def compare(root, binary, backend, clients, env, require_hits, explain):
         counts = {key: item.get("replay", {}) for key, item in items.items()}
         detail = " ".join(f"{name}={v.get('hits', '?')}H/{v.get('misses', '?')}M"
                           for name, v in counts.items())
-        print(f"{backend} {step} {elapsed:.3f}s {detail} output={output[0]}", flush=True)
+        print(f"{backend} {step} {elapsed:.3f}s cpu={cpu:.3f}s {detail} output={output[0]}", flush=True)
         return report["graph_id"], kit["source_id"], counts
 
     first, second, changed, fork, transitive, header = clients

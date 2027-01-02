@@ -25,7 +25,7 @@ before adding it to a one-off job.
 [Workspaces](#xcode-workspace) · [SwiftPM](#standalone-swift-package) · [Local packages](#local-packages-and-frameworks) ·
 [Prebuilts](#swiftpm-prebuilt-libraries) · [Incremental builds](#incremental-builds) ·
 [Profiling](#profile-a-restore) ·
-[Cache maintenance](#inspect-and-prune-the-cache)
+[Cache maintenance](#inspect-and-prune-the-cache) · [Isolated macOS builds](docs/build-vm.md)
 
 ## Install
 

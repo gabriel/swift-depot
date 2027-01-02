@@ -67,20 +67,27 @@ test "$(./probe)" = 42
 if command -v swiftdepot >/dev/null; then swiftdepot --version; fi
 echo 'Guest compiler check passed'
 """
-WARMUP = (
-    r"""
+WARMUP = r"""
+set -eu
 test ! -e "$HOME/Build"
+umask 077
+/usr/bin/sw_vers
+/usr/bin/xcodebuild -version
+/usr/bin/xcrun swift --version
 /usr/bin/xcrun simctl list runtimes
-work=$(mktemp -d)
+work=$(mktemp -d "$HOME/.swiftdepot-warmup.XXXXXXXX")
 cd "$work"
-"""
-    + CHECK
-    + r"""
+/usr/bin/xcrun swift package init --type executable --name SwiftDepotWarmup
+/usr/bin/xcrun swift build --jobs 4
+/usr/bin/xcodebuild -quiet -scheme SwiftDepotWarmup -configuration Debug \
+    -destination 'platform=macOS,arch=arm64' -derivedDataPath "$work/Derived" \
+    CODE_SIGNING_ALLOWED=NO -jobs 4 build
+test -x .build/debug/SwiftDepotWarmup
+test -x Derived/Build/Products/Debug/SwiftDepotWarmup
 cd "$HOME"
-rm "$work/main.swift" "$work/probe"
-rmdir "$work"
+rm -r "$work"
+echo 'Guest toolchains prepared'
 """
-)
 
 
 def relative(value):
@@ -305,7 +312,7 @@ class Machine:
         try:
             with self.running(suspendable=True) as process:
                 self.verify_isolation()
-                self.execute("/bin/sh", "-ec", WARMUP)
+                self.execute("/bin/sh", "-ec", WARMUP, timeout=600)
                 self.call("suspend", WARM)
                 if process.wait(timeout=120) != 0:
                     raise RuntimeError("Failed to suspend the warm template.")
@@ -416,7 +423,13 @@ class Machine:
             self.execute(
                 "/bin/sh",
                 "-ec",
-                'cd "$HOME/Build/src"; exec /usr/bin/tar -czf - -- "$1"',
+                r"""
+                set -C
+                cd "$HOME/Build/src"
+                product="$HOME/Build/product.tar.gz"
+                /usr/bin/tar -czf - -- "$1" > "$product"
+                exec /bin/cat "$product"
+                """,
                 "export",
                 path,
                 stdout=output,
@@ -431,6 +444,19 @@ class Machine:
             f.seek(0)
             for chunk in iter(lambda: f.read(1024 * 1024), b""):
                 digest.update(chunk)
+        # A short guest-agent transfer can still have a valid gzip header.
+        # Check the bytes in the guest before publishing the host copy.
+        self.execute(
+            "/bin/sh",
+            "-ec",
+            r"""
+            cd "$HOME/Build"
+            printf '%s  product.tar.gz\n' "$1" | /usr/bin/shasum -a 256 -c -
+            """,
+            "verify",
+            digest.hexdigest(),
+            timeout=600,
+        )
         partial.rename(job / "product.tar.gz")
         return digest.hexdigest()
 

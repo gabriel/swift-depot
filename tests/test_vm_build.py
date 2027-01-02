@@ -246,8 +246,23 @@ class GuestTests(unittest.TestCase):
             m.prepare_warm()
             run.assert_called_once_with(suspendable=True)
             verify.assert_called_once()
-            execute.assert_called_once_with("/bin/sh", "-ec", vm.WARMUP)
+            execute.assert_called_once_with("/bin/sh", "-ec", vm.WARMUP, timeout=600)
         self.assertEqual([c.args[0] for c in m.call.call_args_list], ["get", "clone", "suspend", "get"])
+
+    def test_warmup_failure_discards_template_before_suspend(self):
+        machine = vm.Machine(Path("/trusted"), Path(vm.WARM), None)
+        machine.call = Mock(return_value=Mock(stdout=b'{"State":"stopped"}'))
+        with (
+            patch.object(machine, "running"),
+            patch.object(machine, "verify_isolation"),
+            patch.object(
+                machine, "execute", side_effect=subprocess.CalledProcessError(65, "xcodebuild")
+            ),
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            machine.prepare_warm()
+        self.assertEqual([c.args[0] for c in machine.call.call_args_list], ["get", "clone", "delete"])
+        self.assertEqual(machine.call.call_args.args, ("delete", "sd-warm"))
 
     def test_failed_warm_setup_only_deletes_a_new_template(self):
         machine = vm.Machine(Path("/trusted"), Path(vm.WARM), None)
@@ -312,6 +327,9 @@ class GuestTests(unittest.TestCase):
         payload = b"\x1f\x8bopaque"
 
         def send(*args, **kwargs):
+            if args[-2] == "verify":
+                self.assertEqual(args[-1], hashlib.sha256(payload).hexdigest())
+                return
             self.assertEqual(args[-1], "build/a file")
             kwargs["stdout"].write(payload)
 
@@ -321,6 +339,36 @@ class GuestTests(unittest.TestCase):
             self.machine.export("build/a file", out)
             self.assertEqual([p.name for p in out.iterdir()], ["product.tar.gz"])
             self.assertEqual((out / "product.tar.gz").read_bytes(), payload)
+
+    def test_short_export_with_valid_gzip_header_stays_partial(self):
+        # Exercise both guest shell commands on a synthetic home directory.
+        # Simulate a successful cat whose final bytes did not reach the host.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Build/src"
+            src.mkdir(parents=True)
+            (src / "a file").write_bytes(b"compiled data")
+            out = root / "job"
+            out.mkdir()
+
+            def execute(*args, **kwargs):
+                target = kwargs.get("stdout", subprocess.DEVNULL)
+                subprocess.run(
+                    args,
+                    env={"PATH": vm.HOST_PATH, "HOME": tmp, "TMPDIR": tmp},
+                    stdout=target,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                )
+                if args[-2] == "export":
+                    target.truncate(target.tell() - 8)
+
+            self.machine.execute = execute
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                self.machine.export("a file", out)
+            self.assertEqual(failure.exception.cmd[-2], "verify")
+            self.assertTrue((out / "product.partial").read_bytes().startswith(b"\x1f\x8b"))
+            self.assertFalse((out / "product.tar.gz").exists())
 
     def test_bad_transfer_never_publishes_a_product(self):
         def fail(*args, **kwargs):

@@ -26,11 +26,14 @@ install -m 755 "$binary" "$stage/swiftdepot"
 codesign --force --sign - --identifier dev.swiftdepot.cli "$stage/swiftdepot"
 codesign --verify --strict "$stage/swiftdepot"
 cp LICENSE README.md "$stage"
-mkdir "$stage/docs"
-cp docs/evaluation.md docs/whitepaper.md "$stage/docs/"
+mkdir "$stage/docs" "$stage/scripts"
+cp docs/evaluation.md docs/whitepaper.md docs/build-vm.md "$stage/docs/"
+install -m 755 scripts/vm_build.py "$stage/scripts/vm_build.py"
 archive="swiftdepot-$tag-macos-arm64.tar.gz"
-COPYFILE_DISABLE=1 tar -czf "$out/$archive" -C "$stage" swiftdepot LICENSE README.md docs/evaluation.md docs/whitepaper.md
+COPYFILE_DISABLE=1 tar -czf "$out/$archive" -C "$stage" swiftdepot LICENSE README.md \
+  docs/evaluation.md docs/whitepaper.md docs/build-vm.md scripts/vm_build.py
 mkdir "$stage/check"
 tar -xzf "$out/$archive" -C "$stage/check"
 test "$("$stage/check/swiftdepot" --version)" = "$version"
+"$stage/check/scripts/vm_build.py" --help >/dev/null
 (cd "$out" && shasum -a 256 "$archive" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)

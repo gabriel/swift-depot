@@ -31,3 +31,11 @@
 ## Follow-up prompt for GPT-6 Luna
 
 > In GPT-6 Luna, monitor the updated head of gabriel/swift-depot PR #16 on codex/reduce-build-contention after the Xcode indexing correction. Check the signed fixtures, cross-project reuse and all other required checks. Report the final SHA and run URL. Diagnose and fix failures, run focused tests and push the fix, then monitor again. Coordinate before editing measured code or running local tests as the five-app benchmark is active. Keep all correctness checks. Do not change app checkouts or benchmark data, merge, release or delegate.
+
+## Follow-up prompt for GPT-6 Luna
+
+> Please send further updates only on a failure, a blocker, or the final result. Keep monitoring the same PR and report the signed fixture results together with the final workflow status.
+
+## Follow-up prompt for GPT-6 Luna
+
+> In GPT-6 Luna, monitor the updated PR #16 on codex/reduce-build-contention after the benchmark and documentation changes. Verify all signed Apple Silicon checks, including the independent signature test and CPU counters. Diagnose and fix failures, run focused tests, push any necessary fix and monitor each updated head. Coordinate before editing files or running local tests because the Mac startup disk is full. Report only a failure, a blocker or the final SHA, run URL and results. Do not edit app checkouts or measurement data, merge, release or delegate.

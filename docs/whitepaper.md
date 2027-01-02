@@ -10,10 +10,11 @@ even if the first app later fails to compile.
 
 The apps can have different lockfiles. They need to agree on the
 library's Git commit, the commits it imports and the build environment.
-In a [two-app experiment](#what-waiting-costs), starting independent
-work early reduced the first fill from 74.05 to 71.80 seconds. The
-biggest savings came on later builds. With the libraries ready, both
-apps finished in 33.31 seconds, down from 53.70 for an ordinary build.
+
+In a [two-app experiment](#does-preparing-libraries-pay-for-itself),
+both apps finished in 36.69 seconds with prepared libraries, compared
+with 59.04 seconds using the ordinary build. On the first run, preparing
+the libraries and building the apps together took 76.55 seconds.
 
 Use one cache per trusted user and one scratch directory per worktree.
 Run the same command from each package directory with a [source build
@@ -293,97 +294,136 @@ record successful replays need no correction.
 
 ## Measurements
 
-We compared ordinary builds with prepared libraries on five private
-apps. The comparison below measures the full feature. The
-[concurrent test](#what-waiting-costs) compares the two schedulers
-with `--precompiled` enabled on both.
+We tested five private apps at the same revisions as the
+[previous study](https://github.com/gabriel/swift-depot/blob/5fb2296dfdba41affa7ab60f3aacc7f6a6e80c7c/docs/evaluation.md#measuring-complete-apps). A and B are macOS
+Xcode apps, C and D are SwiftPM executables, and E targets iOS Simulator.
+C used a separate Mac mini guest. Each project retained its original
+lockfile. Timings are medians in seconds, measured through process exit.
 
-Each project used its original lockfile and its own cache. We primed
-both build paths, then gave each fresh build a new scratch directory
-with no local build products. Times are median seconds from
-**ordinary → prepared**. Wins count pairs where prepared libraries
-saved time.
+### What a ready library saves
 
-| App | Libraries | Fresh (s) | Time saved | Wins |
+Each fresh build started with a new workspace. The three Xcode apps
+received identical copies of their primed compiler stores. The table
+compares **ordinary #15 → prepared #16**. Wins count rounds in which the
+prepared workflow finished sooner. The cost of creating the libraries
+appears separately below.
+
+| App | Libraries | Fresh (s) | Wall saved | Wins |
 | --- | --- | --- | --- | --- |
-| A | 14 | 13.97 → 10.26 | +26.6% | 8/8 |
-| B | 19 | 21.77 → 16.86 | +22.6% | 8/8 |
-| C | 16 | 51.36 → 30.13 | +41.3% | 8/8 |
-| D | 2 | 12.88 → 12.12 | +5.9% | 7/8 |
-| E | 17 | 25.45 → 19.10 | +24.9% | 8/8 |
+| A | 14 | 16.95 → 11.69 | +31.0% | 12/12 |
+| B | 19 | 24.19 → 19.16 | +20.8% | 12/12 |
+| C | 16 | 49.56 → 27.10 | +45.3% | 12/12 |
+| D | 2 | 12.83 → 12.27 | +4.4% | 9/12 |
+| E | 17 | 28.04 → 20.02 | +28.6% | 10/12 |
 
-A and B are macOS Xcode projects. C and D are macOS SwiftPM executables.
-E targets iOS Simulator. C used a separate Mac mini guest. Compare
-within a row. The harness checked 1,560 uses of the prepared archives
-and verified that no selected library was rebuilt. The first fresh
-pair for each app had the same set of defined Swift symbol names.
+The new version reused **2,340** library instances in
+168 measured builds with prepared libraries, including edits and
+additional tests with empty compiler stores. Every selected archive had
+to match the producer's bytes. We checked dynamic dependencies, bundle
+contents and defined Swift symbols. A separate generic iOS build used
+17 device archives and reused no simulator slices. After an edit, E's
+compiler-generated local SwiftUI helpers varied with the inputs Xcode
+recompiled. The new version matched ordinary incremental compilation
+on all defined Swift symbols. See the [iOS check](evaluation.md#checking-the-ios-edit).
 
-Prepared libraries saved time in 39 of 40 fresh pairs. An edit in the
-same checkout is a different workload. Precompilation won only 9 of 30
-edit pairs and 12 of 30 no-op pairs. D saved less than a second on a
-fresh build, and all six of its edits and all six no-ops took longer.
-Keep an ordinary incremental build as the baseline for everyday editing.
+### What changed from #15
 
-The [evaluation](evaluation.md#precompiled-libraries) includes first-use
-costs, empty compiler caches and a [controlled wait](evaluation.md#first-fills)
-on each app. For A, holding one library for ten seconds left 13 others
-ready to build. The new scheduler cut total time from 33.48 to 24.26
-seconds. For D, the only product was blocked and both versions waited
-the entire ten seconds.
+To isolate the changes in [#16](https://github.com/gabriel/swift-depot/pull/16),
+we gave both versions identical libraries and enabled `--incremental`
+from the first build. Each app ran 12 fresh builds per method. In the
+first six rounds we rebuilt unchanged, added a private Swift declaration
+in one file and then changed its value. Arrows show **#15 → #16**.
+
+| App | Libraries | Fresh (s) | First edit (s) | Second edit (s) | No-op (s) |
+| --- | --- | --- | --- | --- | --- |
+| A | 14 | 12.63 → 11.69 | 15.99 → 11.37 | 11.44 → 11.40 | 8.34 → 8.19 |
+| B | 19 | 18.81 → 19.16 | 19.45 → 16.78 | 11.08 → 11.00 | 5.87 → 5.67 |
+| C | 16 | 28.67 → 27.10 | 9.79 → 10.29 | 9.28 → 9.47 | 2.99 → 3.22 |
+| D | 2 | 12.44 → 12.27 | 3.03 → 2.98 | 3.01 → 3.00 | 1.44 → 1.48 |
+| E | 17 | 20.24 → 20.02 | 27.57 → 23.71 | 14.10 → 13.70 | 5.86 → 5.86 |
+
+The first edit finished sooner in **all 18 Xcode pairs**. The table
+below shows how much work Xcode scheduled and how many Swift frontend
+processes we observed for that edit. The second edit showed little
+change. Across all four commands, the three Xcode apps saved 4.2% to
+12.8% of elapsed time. The SwiftPM apps took 1.6% and 1.9% longer.
+
+| App | Swift files | Compile actions | Observed Swift processes | CPU (s) |
+| --- | --- | --- | --- | --- |
+| A | 35 → 1 | 10 → 1 | 11 → 2 | 40.2 → 13.9 |
+| B | 73 → 8 | 10 → 8 | 11.5 → 10 | 63.3 → 33.1 |
+| E | 279 → 159 | 15 → 14 | 17 → 16 | 89.1 → 77.3 |
+
+One compile action can cover several source files. A compiler cache
+can also satisfy an action without launching the frontend. We sampled
+descendant processes every 100 ms, which can miss short-lived jobs.
+Child CPU time sums user and system seconds. The [evaluation](evaluation.md#paired-build-results)
+includes a separate comparison with the library feature turned off.
 
 ### What waiting costs
 
-We launched A and B together on one Mac with their original pins, matching
-Xcode settings and separate scratch directories. Each trial began with
-cached sources and an empty compiler cache shared by the two processes.
-We rotated six conditions through six rounds. **Both done** measures the
-time from the first start to the last exit, including both app wrappers.
-**Wait** adds up both clients' library lock waits. The values are medians.
+A and B make 33 library requests. Five have matching pinned inputs and
+build settings. We compared #15 with #16 over six paired rounds per
+condition, timing both apps until the last one finished.
+The third row starts A after B has claimed the shared keys.
 
-| Two apps | Built | Reused | Wait (s) | Both done (s) |
+| Both apps | Elapsed (s) | CPU (s) | Wins |
+| --- | --- | --- | --- |
+| First fill | 77.45 → 76.55 | 394.5 → 386.3 | 4/6 |
+| Primed first fill | 39.38 → 39.69 | 147.2 → 146.1 | 3/6 |
+| B claims first | 79.30 → 78.37 | 398.1 → 390.8 | 4/6 |
+| Prepared, empty compiler store | 37.59 → 36.69 | 181.1 → 178.3 | 5/6 |
+| Prepared, primed | 21.33 → 22.30 | 80.1 → 78.8 | 1/6 |
+| No changes | 10.15 → 9.93 | 13.5 → 13.6 | 2/6 |
+| First edit | 24.05 → 19.43 | 81.7 → 49.7 | 6/6 |
+| Second edit | 13.71 → 13.65 | 31.4 → 31.1 | 3/6 |
+| Six and four jobs | 83.99 → 86.29 | 388.0 → 371.0 | 2/6 |
+
+The first fill starts with empty library and compiler stores. The
+primed first fill has compiler entries available. The edit sequence starts
+after a prepared, primed build. In the six-and-four job test the apps set
+different Xcode job counts. With #15 this produced 33 separate libraries.
+With #16 those settings still reached Xcode, and the clients shared five
+completed libraries.
+
+The first edit above followed a compiler cache restored to a new path.
+Xcode included the absolute cache path in A's bridging-header key.
+That caused 12 misses when the cache moved. Restoring it to the same
+path gave a complete replay. The first edit then took **24.71 → 18.37
+seconds** and **105.27 → 48.93 child CPU seconds**. Peak live compilers
+fell from 20 to nine. See the [cache location experiment](evaluation.md#repeating-the-concurrent-edits).
+
+On an empty store, waiting less did not always mean finishing sooner.
+When B claimed the shared libraries first, A waited longer to combine
+two small library builds. This eliminated one native build in every
+round. The median time until both apps finished fell by 0.93 seconds.
+
+### Does preparing libraries pay for itself?
+
+Here both apps start together with an empty compiler store. Separate
+keys force independent library builds. A shared empty store lets either
+producer supply the five matching libraries. The prepared row measures
+the consumers after those libraries are available.
+
+| Starting condition | Both done (s) | CPU (s) | Libraries built | Reused |
 | --- | --- | --- | --- | --- |
-| Ordinary build | — | — | — | 53.70 |
-| Separate keys | 33 | 0 | 0.00 | 70.10 |
-| First fill, #14 | 28 | 5 | 15.35 | 74.05 |
-| First fill, updated | 28 | 5 | 3.34 | 71.80 |
-| Prepared, #14 | 0 | 33 | 0.00 | 32.84 |
-| Prepared, updated | 0 | 33 | 0.00 | 33.31 |
+| Ordinary #15 | 59.04 | 392.8 | — | — |
+| Separate library keys | 75.66 | 424.5 | 33 | 0 |
+| Shared, empty | 76.55 | 386.3 | 28 | 5 |
+| Shared, prepared | 36.69 | 178.3 | 0 | 33 |
 
-A needed 14 libraries and B needed 19. With a shared cache, both versions
-built 28 distinct libraries. With separate keys, the clients built all 33.
-An ordinary build compiles its dependencies as part of the app.
+In these trials, building the libraries separately cost 17.51 seconds
+on the first pair of builds. Starting a fresh pair with the libraries
+ready saved 22.35 seconds against the ordinary build. These medians
+suggest that one additional pair of fresh builds could recover the
+initial cost. Reusing the same workspace or a warm compiler cache
+changes this calculation.
 
-On the first fill, B used to wait before starting any of its 14 missing
-libraries. In all six runs of the updated scheduler, Xcode scheduled ten
-of B's modules before A reported its libraries ready. B reused five from
-A and built the remaining four together.
-
-```text
-B's first fill          Start library work    Libraries ready
-#14                          21.87 s               43.33 s
-Updated                       6.06 s               42.66 s
-```
-
-The numbers above are median times from launch. Starting early cut
-waiting by **78.2%**. The pair finished **3.0% sooner**, winning all six
-rounds. Two builds now compete for the same machine sooner, and B launches
-a second library build. A itself took 2.41 seconds longer at the median.
-
-The best return came on later builds. With all 28 libraries prepared,
-the updated pair took **38.0% less time** than the ordinary pair. It
-scheduled no Swift driver actions for those libraries. The first fill
-still took 18.10 seconds longer than the ordinary build.
-
-With the compiler cache already primed but no prepared libraries, the
-first-fill median moved from 38.78 to 38.15 seconds. Five of six pairs
-improved. We kept the slower run in the results.
-
-**Which app starts first matters.** When we waited for B to claim its
-batch before launching A, A had only four modules it could start early.
-A's wait fell from 21.21 to 12.21 seconds. B still finished last. The
-median for both apps rose from 66.21 to 66.85 seconds, and all six pairs
-took longer. The [full results](evaluation.md#concurrent-builds) include
-the per-app costs and test conditions.
+Each comparison includes all six rounds. Background work and the
+order in which projects claim libraries can change elapsed time. The
+[full results](evaluation.md#concurrent-builds) include per-app times,
+lock waits, peak compiler counts, the isolated job-limit experiment
+and [first fills](evaluation.md#first-fills) for all five apps.
 
 ## Reproduce the experiment
 
@@ -394,6 +434,7 @@ following on Apple Silicon with Xcode selected.
 mise exec -- cargo build --locked --release
 python3 -B scripts/benchmark_precompiled.py --binary target/release/swiftdepot
 python3 -B scripts/benchmark_precompiled.py --release-smoke
+python3 -B scripts/benchmark_compiled.py --runs 1 --pins 2 --files 3 --probe-paths
 ```
 
 The [fixture](../scripts/benchmark_precompiled.py) creates local Git remotes.
@@ -404,6 +445,15 @@ checks also cover an abandoned lock, a changed commit, a fork, a transitive API
 change, compiler flags, a resource bundle, damage to a cached archive and
 a failing app. A separate Xcode project looks up a class solely by name.
 Each successful consumer must print the expected values.
+
+The [compiler fixture](../scripts/benchmark_compiled.py) edits one
+function after a complete replay. On affected Xcode versions, a
+corrected record should leave an unrelated object untouched.
+In a second fresh workspace the first edit changes the function
+signature and must rebuild the caller. Both executables must print
+the new value. Compare `cpu` with wall time and
+`swift_compile_actions` with the cache hits. One logged action can
+cover several input files and need no compiler process on a hit.
 
 For a real project, use [the CLI examples](../README.md#build-dependencies-first)
 and inspect `stats.build.precompiled` with `--json-stats`. Compare wall time

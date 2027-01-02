@@ -65,7 +65,6 @@ th:last-child,td:last-child { padding-right:0 }
   pre { padding:.5em }
   th,td { padding-block:.48em }
   pre,.scroll,tr,li,p { break-inside:avoid }
-  #measurements { break-before:page }
   footer { display:none }
 }
 """.strip()

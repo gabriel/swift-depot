@@ -12,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from benchmark import MANIFEST, ORIGIN, environment, run
+from benchmark import MANIFEST, ORIGIN, child_cpu_seconds, environment, run
 from benchmark_revisions import consumer, libraries
 
 
@@ -51,6 +51,10 @@ fcntl.flock(f, fcntl.LOCK_EX)
 print("locked", flush=True)
 sys.stdin.read()
 """
+    # RUSAGE_CHILDREN is process-wide. Measure the whole overlapping group
+    # once so a sibling's CPU time cannot be attributed to both clients.
+    cpu_start = child_cpu_seconds()
+    start = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         with subprocess.Popen([sys.executable, "-c", holder, entries["Leaf"].with_suffix(".lock")],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:
@@ -85,6 +89,9 @@ sys.stdin.read()
             finally:
                 owner.stdin.close()
         a, b = [job.result() for job in jobs]
+    elapsed = time.perf_counter() - start
+    cpu = child_cpu_seconds() - cpu_start
+    print(f"{backend} contention fixture: {elapsed:.3f}s cpu={cpu:.3f}s", flush=True)
     if (a["coalesced"] or b["coalesced"] or b["batches"][0] != ["Extra"] or "Leaf" not in b["contended"]
             or sorted(a["published"] + b["published"]) != ["Extra", "Kit", "Leaf"]
             or not (a["joined"] or b["joined"]) or a["linked"] != ["Kit", "Leaf"]
@@ -196,7 +203,8 @@ def compare(root, binary, backend, clients, reader, env, release):
         details = report["stats"]["build"]["precompiled"]
         hits = details["reused"]
         print(f"{backend} {label}: {seconds:.3f}s  reused={hits}  published={details['published']}"
-              f"  joined={details['joined']}", flush=True)
+              f"  joined={details['joined']}  library_builds={len(details['batches'])}"
+              f"  wait_ms={details['wait_ms']}", flush=True)
         if details.get("fallback") or (want is not None and (
                 set(hits) != set(want) or set(details["published"]) != set(learn))):
             raise SystemExit(f"Unexpected artifact selection: {details}\n{notes}")

@@ -12,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from benchmark import MANIFEST, check_revisions, environment, fixture, run
+from benchmark import MANIFEST, check_revisions, child_cpu_seconds, environment, fixture, run
 
 
 def check_module_maps(root, binary, cache, env):
@@ -96,9 +96,11 @@ def compare(root, args):
         if outputs is not None:
             cmd += ["-derivedDataPath", outputs]
         cmd.extend(settings)
+        cpu_start = child_cpu_seconds()
         start = time.perf_counter()
         process = subprocess.run(cmd, env=env, cwd=client, text=True, capture_output=True, check=False)
         elapsed = time.perf_counter() - start
+        cpu = child_cpu_seconds() - cpu_start
         if process.returncode:
             raise SystemExit(process.stderr)
         report = json.loads(process.stdout)
@@ -117,10 +119,10 @@ def compare(root, args):
         repaired = stats["build"].get("replayed_inputs", 0)
         if "replayed_inputs" in stats["build"] and (mode != "on" or outputs is not None or kind == "edit"):
             raise SystemExit("Unexpected driver record correction")
-        if kind == "fresh" and mode == "on" and n == args.runs:
+        if mode == "on" and ((kind == "fresh" and n == args.runs) or kind == "replay"):
             count = args.pins * args.files + 3
             print(f"Corrected {repaired}/{count} replayed Swift inputs", flush=True)
-            if repaired == count:
+            if kind == "fresh" and repaired == count:
                 (obj,) = derived.rglob("Unrelated.o")
                 untouched = (obj, obj.stat().st_mtime_ns)
         if kind == "edit" and mode == "on" and untouched and expected == 1:
@@ -141,7 +143,12 @@ def compare(root, args):
             raise SystemExit(f"Unexpected client output: {output}")
         hits = re.search(r"(?m)^note: (\d+) hits / (\d+) cacheable tasks", process.stderr)
         count = f"{hits[1]}/{hits[2]}" if hits else "unreported"
-        print(f"{kind} {n} cache={mode} {elapsed:.3f}s hits={count}", flush=True)
+        # Count the batch header once, even if it lists several primary files.
+        # These actions can hit the compiler cache without launching a frontend.
+        jobs = sum(line.startswith("SwiftCompile normal ") and " Compiling" in line
+                   for line in process.stderr.splitlines())
+        print(f"{kind} {n} cache={mode} {elapsed:.3f}s hits={count}"
+              f" cpu={cpu:.3f}s swift_compile_actions={jobs}", flush=True)
         if args.probe_paths and kind == "prime":
             compiler_settings(process.stderr)
         return elapsed
@@ -160,12 +167,15 @@ def compare(root, args):
                 shutil.rmtree(root / f"{mode}-{n}")
     for mode, times in samples.items():
         print(f"fresh median cache={mode} {statistics.median(times):.3f}s", flush=True)
+    # Keep a separate fully replayed workspace for the caller test.
+    trial("on", "replay", "caller", 0)
     helper.write_text("func value() -> Int { 1 }\n")
     for mode in samples:
         trial(mode, "edit", args.runs, 1)
-    # A signature edit must invalidate the unedited caller as well.
+    # The first edit must also be able to invalidate a caller, before
+    # any local compile in this workspace can refresh the graph.
     helper.write_text("func value(result: Int = 2) -> Int { result }\n")
-    trial("on", "edit", args.runs, 2)
+    trial("on", "edit", "caller", 2)
 
     # Outside the timing comparison, move the checkout and change a compiler
     # setting. A valid cache hit must preserve the new program's behavior.

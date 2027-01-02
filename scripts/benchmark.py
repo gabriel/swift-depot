@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import random
+import resource
 import shutil
 import statistics
 import subprocess
@@ -15,6 +16,12 @@ from pathlib import Path
 
 ORIGIN = "https://example.invalid/"
 MANIFEST = "// swift-tools-version: 6.3\nimport PackageDescription\n"
+
+
+def child_cpu_seconds():
+    """Cumulative user and system time of finished child processes."""
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
 
 
 def run(args, cwd, env):

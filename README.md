@@ -121,6 +121,14 @@ Xcode decides which compile jobs can replay Swift modules, object files and
 Clang results from `$cache/CompilationCache.noindex`. SwiftDepot enables its
 compilation cache and maps source, workspace and output paths so moving
 the checkout can still produce cache hits.
+
+Keep `--cache` at a **stable absolute path** and vary `--scratch` by
+worktree. On CI, restore the compiler store to its original location
+when possible. In an [Xcode 27.3 test](docs/evaluation.md#repeating-the-concurrent-edits),
+moving the same cache caused 12 misses in an app with a bridging
+header. Both fresh scratch directories at the original cache path
+got all 99 hits.
+
 The build system still runs dependency analysis, scripts and linking as
 needed. Build databases, writable checkouts and app bundles stay private.
 
@@ -134,8 +142,9 @@ leave the project's path settings intact.
 - Use `build --no-compiler-cache xcode …` to keep the project's own compiler
   settings. To explicitly turn caching off for a comparison, also pass
   `COMPILATION_CACHE_ENABLE_CACHING=NO` after `--`.
-- For an existing private workspace on trusted local storage, add
-  [`--incremental`](#incremental-builds) before `build` to reduce verification.
+- On trusted local storage, use [`--incremental`](#incremental-builds)
+  from the first build in a private workspace. It speeds up later checks
+  and can avoid recompiling unchanged Swift files after a cache hit.
 - Use `--offline` before `build` to require cached restore inputs. This does
   not block network access by native tools, plugins or build scripts.
 
@@ -467,26 +476,33 @@ Package.resolved + project or manifest + toolchain
 
 ## Performance
 
-When two macOS apps started with an empty library store and compiler
-cache, the [updated scheduler](docs/evaluation.md#concurrent-builds)
-reduced median lock wait from **15.35 to 3.34 seconds**. Both apps
-finished in **71.80 seconds**, down from 74.05 with
-[PR #14](https://github.com/gabriel/swift-depot/pull/14). One app started
-ten independent libraries while the other built the five they shared.
-When we reversed which app claimed the shared work, lock wait also fell
-but the pair took 1.0% longer.
+The largest improvement was the **first edit after Xcode restored
+compiler outputs**. In [six paired trials](docs/evaluation.md#repeating-the-concurrent-edits),
+two macOS apps built at the same time with `--incremental`, the same
+prepared libraries and a fixed cache path. The table compares
+[PR #15](https://github.com/gabriel/swift-depot/pull/15) with
+[PR #16](https://github.com/gabriel/swift-depot/pull/16). Times are medians.
 
-For a single pair of builds, the ordinary path took 53.70 seconds.
-With the libraries prepared, the pair took 33.31 seconds.
-Preparation pays off when later builds can use the same entries.
+| Both apps | Wall time, #15 → #16 | Child CPU seconds, #15 → #16 |
+| --- | ---: | ---: |
+| Fresh workspace | 18.80 → 19.02 s | 52.20 → 52.31 |
+| No changes | 8.68 → 8.79 s | 13.16 → 13.24 |
+| First edit | **24.71 → 18.37 s** | **105.27 → 48.93** |
+| Second edit | 12.30 → 12.19 s | 30.11 → 30.01 |
+| Entire sequence | 64.56 → 58.47 s | 200.71 → 144.48 |
 
-Across [five apps](docs/whitepaper.md#measurements), `build --precompiled`
-with prepared libraries won **39 of 40 fresh pairs**. Median time fell
-22.6% to 41.3% for the four projects with 14–19 eligible libraries and
-5.9% for the two-library project. In-place edits improved in 9 of 30
-pairs and no-ops in 12 of 30. For a long-lived checkout, measure your
-[edit loop and first-use cost](docs/evaluation.md#paired-build-results)
-before changing the default.
+For the first edit Xcode scheduled **9 Swift files instead of 108**.
+We observed 12 Swift frontend processes, down from 22. All three Xcode
+apps [finished the first edit sooner](docs/evaluation.md#paired-build-results)
+in every pair. The two SwiftPM apps took 1.6% and 1.9% longer over the
+four commands. SwiftPM skips this Xcode-specific correction.
+
+Across [five apps](docs/whitepaper.md#measurements), using prepared
+libraries on #16 beat ordinary builds on #15 in **55 of 60** fresh
+workspaces. Budget for [creating the libraries](docs/evaluation.md#cost-of-creating-libraries)
+separately. With an empty compiler cache the two macOS apps took 76.55 s
+to prepare dependencies and build together, 59.04 s for ordinary builds
+and 36.69 s with libraries ready.
 
 In a [four-package Xcode benchmark](docs/evaluation.md#compiled-builds),
 fresh builds took a median **3.47 s with compiler reuse** and **4.06 s

@@ -12,7 +12,14 @@ import tempfile
 import time
 from pathlib import Path
 
-from benchmark import MANIFEST, check_revisions, environment, fixture, run
+from benchmark import (
+    MANIFEST,
+    check_revisions,
+    child_cpu_seconds,
+    environment,
+    fixture,
+    run,
+)
 
 
 def check_module_maps(root, binary, cache, env):
@@ -72,13 +79,21 @@ def compare(root, args):
     binary = args.binary.resolve()
     cache = root / "cache"
     source = client / "Sources/Client/main.swift"
+    helper = source.with_name("Value.swift")
+    helper.write_text("func value() -> Int { 0 }\n")
+    source.with_name("Unrelated.swift").write_text("func unrelated() -> Int { 0 }\n")
+    source.write_text("import Kit0\nprint(Kit0.value0 + value() + unrelated())\n")
+    untouched = None
     fingerprint = None
 
-    def trial(mode, kind, n, expected, *settings, reuse=None, outputs=None):
-        nonlocal fingerprint
+    def trial(mode, kind, n, expected, *settings, reuse=None, outputs=None, incremental=True):
+        nonlocal fingerprint, untouched
         # Change both the scratch and DerivedData paths on every fresh build.
         folder = root / f"{mode}-{reuse if reuse is not None else n}"
-        cmd = [binary, "--cache", cache, "--scratch", folder, "--incremental", "--json-stats"]
+        cmd = [binary, "--cache", cache, "--scratch", folder]
+        if incremental:
+            cmd.append("--incremental")
+        cmd.append("--json-stats")
         if kind != "prime":
             cmd.append("--offline")
         cmd.append("build")
@@ -91,9 +106,11 @@ def compare(root, args):
         if outputs is not None:
             cmd += ["-derivedDataPath", outputs]
         cmd.extend(settings)
+        cpu_start = child_cpu_seconds()
         start = time.perf_counter()
         process = subprocess.run(cmd, env=env, cwd=client, text=True, capture_output=True, check=False)
         elapsed = time.perf_counter() - start
+        cpu = child_cpu_seconds() - cpu_start
         if process.returncode:
             raise SystemExit(process.stderr)
         report = json.loads(process.stdout)
@@ -109,6 +126,20 @@ def compare(root, args):
                 or (kind != "prime" and (stats["native_resolution"] or stats["fetched_pins"]))):
             raise SystemExit(f"Unexpected graph or build state: {report}")
         derived = outputs or packages.with_suffix(".DerivedData")
+        repaired = stats["build"].get("replayed_inputs", 0)
+        eligible = incremental and mode == "on" and outputs is None and kind != "edit"
+        if "replayed_inputs" in stats["build"] and not eligible:
+            raise SystemExit("Unexpected driver record correction")
+        if eligible and ((kind == "fresh" and n == args.runs) or kind == "replay"):
+            count = args.pins * args.files + 3
+            print(f"Corrected {repaired}/{count} replayed Swift inputs", flush=True)
+            if kind == "fresh" and repaired == count:
+                (obj,) = derived.rglob("Unrelated.o")
+                untouched = (obj, obj.stat().st_mtime_ns)
+        if incremental and kind == "edit" and mode == "on" and untouched and expected == 1:
+            obj, timestamp = untouched
+            if obj.stat().st_mtime_ns != timestamp:
+                raise SystemExit("A body-only edit rebuilt an unrelated Swift file after full replay")
         product = derived / "Build/Products/Debug/Client"
         output = run([product], client, env)[1].splitlines()
         if kind in {"relocate", "probe"}:
@@ -123,7 +154,12 @@ def compare(root, args):
             raise SystemExit(f"Unexpected client output: {output}")
         hits = re.search(r"(?m)^note: (\d+) hits / (\d+) cacheable tasks", process.stderr)
         count = f"{hits[1]}/{hits[2]}" if hits else "unreported"
-        print(f"{kind} {n} cache={mode} {elapsed:.3f}s hits={count}", flush=True)
+        # Count the batch header once, even if it lists several primary files.
+        # These actions can hit the compiler cache without launching a frontend.
+        jobs = sum(line.startswith("SwiftCompile normal ") and " Compiling" in line
+                   for line in process.stderr.splitlines())
+        print(f"{kind} {n} cache={mode} {elapsed:.3f}s hits={count}"
+              f" cpu={cpu:.3f}s swift_compile_actions={jobs}", flush=True)
         if args.probe_paths and kind == "prime":
             compiler_settings(process.stderr)
         return elapsed
@@ -142,9 +178,20 @@ def compare(root, args):
                 shutil.rmtree(root / f"{mode}-{n}")
     for mode, times in samples.items():
         print(f"fresh median cache={mode} {statistics.median(times):.3f}s", flush=True)
-    source.write_text("import Kit0\nprint(Kit0.value0 + 1)\n")
+    # Keep a separate fully replayed workspace for the caller test.
+    trial("on", "replay", "caller", 0)
+    if args.probe_paths:
+        # Keep compiler caching on and omit --incremental for a control.
+        trial("on", "fresh", "strict", 0, incremental=False)
+    helper.write_text("func value() -> Int { 1 }\n")
     for mode in samples:
         trial(mode, "edit", args.runs, 1)
+    if args.probe_paths:
+        trial("on", "edit", "strict", 1, incremental=False)
+    # The first edit must also be able to invalidate a caller, before
+    # any local compile in this workspace can refresh the graph.
+    helper.write_text("func value(result: Int = 2) -> Int { result }\n")
+    trial("on", "edit", "caller", 2)
 
     # Outside the timing comparison, move the checkout and change a compiler
     # setting. A valid cache hit must preserve the new program's behavior.
@@ -181,7 +228,7 @@ if __name__ == "__main__":
     parser.add_argument("--files", type=int, default=20)
     parser.add_argument("--runs", type=int, default=4)
     parser.add_argument("--probe-paths", action="store_true",
-                        help="Check compiler settings and vary package and output paths separately")
+                        help="Check full verification, compiler settings and package and output paths")
     options = parser.parse_args()
     if min(options.runs, options.pins, options.files) < 1 or not options.binary.is_file():
         parser.error("Provide a built binary and positive counts")

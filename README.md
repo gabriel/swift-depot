@@ -121,6 +121,14 @@ Xcode decides which compile jobs can replay Swift modules, object files and
 Clang results from `$cache/CompilationCache.noindex`. SwiftDepot enables its
 compilation cache and maps source, workspace and output paths so moving
 the checkout can still produce cache hits.
+
+Keep `--cache` at a **stable absolute path** and vary `--scratch` by
+worktree. On CI, restore the compiler store to its original location
+when possible. In an [Xcode 27.3 test](docs/evaluation.md#repeating-the-concurrent-edits),
+moving the same cache caused 12 misses in an app with a bridging
+header. Both fresh scratch directories at the original cache path
+got all 99 hits.
+
 The build system still runs dependency analysis, scripts and linking as
 needed. Build databases, writable checkouts and app bundles stay private.
 
@@ -134,8 +142,9 @@ leave the project's path settings intact.
 - Use `build --no-compiler-cache xcode …` to keep the project's own compiler
   settings. To explicitly turn caching off for a comparison, also pass
   `COMPILATION_CACHE_ENABLE_CACHING=NO` after `--`.
-- For an existing private workspace on trusted local storage, add
-  [`--incremental`](#incremental-builds) before `build` to reduce verification.
+- On trusted local storage, use [`--incremental`](#incremental-builds)
+  from the first build in a private workspace. It speeds up later checks
+  and can avoid recompiling unchanged Swift files after a cache hit.
 - Use `--offline` before `build` to require cached restore inputs. This does
   not block network access by native tools, plugins or build scripts.
 
@@ -189,15 +198,18 @@ the checkout root.
 2. It reuses verified static libraries and groups the remaining work by
    product. If another process is building Leaf, a product that imports
    Leaf waits. An independent product can build and publish immediately.
-   SwiftDepot checks the shared result and takes over if the producer exits
-   without publishing.
+   When several keys are busy and more work would remain than can start
+   now, SwiftDepot can wait once to avoid an extra native build. It drops
+   all claims before waiting, verifies each shared result and takes over
+   if a producer exits without publishing.
 3. SwiftDepot publishes the libraries **before the app starts**. Xcode or
    SwiftPM uses private copies, processes resources and builds any remaining
    source targets. A failed app build leaves published libraries available.
 
 The key includes each target's repository, commit, imported package commits,
 toolchain, SDK, architecture, configuration and build flags. Unrelated pins,
-the app's name and scratch paths stay out of the library key. Use
+the app's name and scratch paths stay out of the library key. Clients with
+different Xcode `-jobs` or SwiftPM `--jobs` limits can share libraries. Use
 `SWIFTDEPOT_BUILD_ENV` to distinguish additional inputs such as a custom
 toolchain revision. Leave the flag off for packages that require physical
 source paths, untracked external inputs or nonstandard build settings.
@@ -364,6 +376,15 @@ expected digest and metadata match, SwiftDepot skips reading file contents
 for that tree. A changed tree gets a full check. Fresh copies, downloads and
 project-supplied local frameworks always get full content checks.
 
+For Xcode builds, start with `--incremental` on the **first** build in
+new scratch space. Apple Swift 6.4 can mark a module's files unfinished
+even when Xcode has restored them all from its compiler cache. That can
+make a small first edit recompile the entire module. SwiftDepot can
+[correct that build record](docs/whitepaper.md#the-first-edit-after-a-cache-hit)
+in its own new arm64 Debug DerivedData. It leaves existing builds,
+custom `-derivedDataPath` directories and unfamiliar formats alone.
+Omit `--incremental` to leave the driver's records untouched.
+
 This shortcut relies on trustworthy file identities and high-resolution
 change times. Omit `--incremental` on shared or coarse-timestamp filesystems,
 after restoring a filesystem snapshot, or whenever you need every byte
@@ -455,26 +476,33 @@ Package.resolved + project or manifest + toolchain
 
 ## Performance
 
-When two macOS apps started with an empty library store and compiler
-cache, the [updated scheduler](docs/evaluation.md#concurrent-builds)
-reduced median lock wait from **15.35 to 3.34 seconds**. Both apps
-finished in **71.80 seconds**, down from 74.05 with
-[PR #14](https://github.com/gabriel/swift-depot/pull/14). One app started
-ten independent libraries while the other built the five they shared.
-When we reversed which app claimed the shared work, lock wait also fell
-but the pair took 1.0% longer.
+The largest improvement was the **first edit after Xcode restored
+compiler outputs**. In [six paired trials](docs/evaluation.md#repeating-the-concurrent-edits),
+two macOS apps built at the same time with `--incremental`, the same
+prepared libraries and a fixed cache path. The table compares
+[PR #15](https://github.com/gabriel/swift-depot/pull/15) with
+[PR #16](https://github.com/gabriel/swift-depot/pull/16). Times are medians.
 
-For a single pair of builds, the ordinary path took 53.70 seconds.
-With the libraries prepared, the pair took 33.31 seconds.
-Preparation pays off when later builds can use the same entries.
+| Both apps | Wall time, #15 → #16 | Child CPU seconds, #15 → #16 |
+| --- | ---: | ---: |
+| Fresh workspace | 18.80 → 19.02 s | 52.20 → 52.31 |
+| No changes | 8.68 → 8.79 s | 13.16 → 13.24 |
+| First edit | **24.71 → 18.37 s** | **105.27 → 48.93** |
+| Second edit | 12.30 → 12.19 s | 30.11 → 30.01 |
+| Entire sequence | 64.56 → 58.47 s | 200.71 → 144.48 |
 
-Across [five apps](docs/whitepaper.md#measurements), `build --precompiled`
-with prepared libraries won **39 of 40 fresh pairs**. Median time fell
-22.6% to 41.3% for the four projects with 14–19 eligible libraries and
-5.9% for the two-library project. In-place edits improved in 9 of 30
-pairs and no-ops in 12 of 30. For a long-lived checkout, measure your
-[edit loop and first-use cost](docs/evaluation.md#paired-build-results)
-before changing the default.
+For the first edit Xcode scheduled **9 Swift files instead of 108**.
+We observed 12 Swift frontend processes, down from 22. All three Xcode
+apps [finished the first edit sooner](docs/evaluation.md#paired-build-results)
+in every pair. The two SwiftPM apps took 1.6% and 1.9% longer over the
+four commands. SwiftPM skips this Xcode-specific correction.
+
+Across [five apps](docs/whitepaper.md#measurements), using prepared
+libraries on #16 beat ordinary builds on #15 in **55 of 60** fresh
+workspaces. Budget for [creating the libraries](docs/evaluation.md#cost-of-creating-libraries)
+separately. With an empty compiler cache the two macOS apps took 76.55 s
+to prepare dependencies and build together, 59.04 s for ordinary builds
+and 36.69 s with libraries ready.
 
 In a [four-package Xcode benchmark](docs/evaluation.md#compiled-builds),
 fresh builds took a median **3.47 s with compiler reuse** and **4.06 s
@@ -547,6 +575,10 @@ pin. Missing `replay` means no attributable remarks were observed. An
 up-to-date target, a binary package or an unfamiliar log format can all
 produce this result. Neither the counters nor log text affect cache decisions.
 
+`stats.build.replayed_inputs` counts Swift file statuses corrected after
+a fresh incremental Xcode build. Zero means the check made no changes.
+The field is absent when SwiftDepot skips the check.
+
 For projects with Git pins, `build --precompiled` adds
 `stats.build.precompiled` to the JSON report. Compare `environment` across
 apps to check whether their build settings match. A plan miss in one app
@@ -554,6 +586,11 @@ can still reuse libraries another app prepared. `published` lists newly
 built modules. `reused` includes `joined`, the hits found after taking
 a lock. `batches` lists the modules requested in each native dependency
 build, in order. An empty list means no dependency build ran.
+`coalesced` records whether SwiftDepot deferred a smaller first batch
+to try to combine it with the remaining work.
+When present, `overlap_jobs` reports the Xcode job limit SwiftDepot
+applied to temporary dependencies while multiple library keys were
+busy. An explicit `-jobs` takes precedence. The app keeps its settings.
 `contended` lists the target locks SwiftDepot found busy. A lock can
 be free by the time independent work finishes, so `wait_ms` can still
 be zero. `linked` lists the libraries observed in the consumer's build

@@ -1,10 +1,11 @@
 //! Drive native builds with compiler caching and optional static dependency artifacts.
 mod compiler;
+mod incremental;
 pub(crate) mod precompiled;
 mod remarks;
 
 use crate::pins::Pin;
-use crate::swiftpm::{Input, run_native};
+use crate::swiftpm::{Graph, Input, run_native};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::Serialize;
@@ -35,12 +36,28 @@ pub struct Build {
 pub struct BuildStats {
     pub native_build_ms: u128,
     pub combined_resolution: bool,
+    #[serde(skip)]
+    fresh: Option<incremental::Fresh>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replayed_inputs: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     precompiled: Option<precompiled::Stats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     compiler_cache: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     dependencies: Vec<remarks::Dependency>,
+}
+
+impl BuildStats {
+    // Called only after a successful build and workspace validation, with
+    // the same private scratch lock that covered the native invocation.
+    pub fn finish_incremental(&mut self, graph: &Graph) -> Result<()> {
+        if let Some(fresh) = self.fresh.take() {
+            graph.unchanged()?;
+            self.replayed_inputs = Some(fresh.finish());
+        }
+        Ok(())
+    }
 }
 
 fn option(arg: &OsStr) -> &[u8] {
@@ -164,11 +181,15 @@ impl Build {
         // Swift Build canonicalizes source symlinks. Continue mapping the
         // real pinned sources even when the manifest lives in a build view.
         let workspace = view.map_or(packages, |(path, _)| path);
+        let mut fresh = None;
         let mut cmd = if let Some(mut cmd) = self.input.xcode_command(workspace)? {
             cmd.arg("-disableAutomaticPackageResolution");
             if !extra.iter().any(|a| option(a) == b"-derivedDataPath") {
-                cmd.arg("-derivedDataPath")
-                    .arg(workspace.with_added_extension("DerivedData"));
+                let derived = workspace.with_added_extension("DerivedData");
+                cmd.arg("-derivedDataPath").arg(&derived);
+                if compiler_cache.is_some() {
+                    fresh = incremental::Fresh::new(derived);
+                }
             }
             if let Some(path) = &compiler_cache {
                 compiler::xcode(&mut cmd, path, packages, pins, self.cache_remarks)?;
@@ -218,6 +239,8 @@ impl Build {
         Ok(BuildStats {
             native_build_ms: start.elapsed().as_millis(),
             combined_resolution: combined,
+            fresh,
+            replayed_inputs: None,
             precompiled: None,
             compiler_cache,
             dependencies,

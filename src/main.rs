@@ -36,7 +36,7 @@ struct Args {
     /// Require a cached graph and skip restore downloads. Native builds may use the network.
     #[arg(long)]
     offline: bool,
-    /// Reuse verified digests for unchanged file metadata in trusted private workspaces.
+    /// Reuse verified digests and correct fully replayed Swift build records in trusted private workspaces.
     #[arg(long)]
     incremental: bool,
     /// Print a versioned JSON object instead of the package path.
@@ -352,12 +352,15 @@ impl Args {
                 return Ok(None);
             };
             graph.unchanged()?;
-            let stats = if build.precompiled && !graph.pins.is_empty() {
+            let mut stats = if build.precompiled && !graph.pins.is_empty() {
                 build::precompiled::run(build, &self.cache, &destination, graph, receipt, &checks)?
             } else {
                 build.run(&self.cache, &destination, &graph.pins, false, None)?
             };
             receipt.verify_records(graph, &destination)?;
+            if self.incremental {
+                stats.finish_incremental(graph)?;
+            }
             Ok(Some(stats))
         };
         if existing && let Some(receipt) = &cached {
@@ -495,6 +498,10 @@ impl Args {
         }
         if combined.is_none() {
             stats.build = run_build(&receipt)?;
+        } else if self.incremental
+            && let Some(stats) = &mut stats.build
+        {
+            stats.finish_incremental(graph)?;
         }
         stats.reused_tree_digests = checks.finish();
         Ok(report)

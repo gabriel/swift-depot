@@ -170,6 +170,9 @@ impl Pin {
             "--quiet",
             "--depth=1",
             "--no-tags",
+            // Fetch can spawn a detached `maintenance run --auto` child. It
+            // may rewrite .git while we hash and copy this source snapshot.
+            "--no-auto-maintenance",
             "--no-write-fetch-head",
             "origin",
             revision,

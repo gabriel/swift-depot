@@ -14,6 +14,7 @@ pub(super) struct Target<'a> {
 pub(super) struct Batch<'a> {
     pub products: Vec<&'a Product>,
     pub claims: Vec<(Target<'a>, store::Lock)>,
+    pub blockers: usize,
 }
 
 pub(super) enum Next<'a> {
@@ -73,11 +74,21 @@ impl<'a> Queue<'a> {
             }
         }
         if !locks.is_empty() {
+            if !stats.coalesced && stats.batches.is_empty() && self.coalesce(&locks, &busy)? {
+                // Dropping all tentative locks here lets the next pass reclaim
+                // the entire set, including work abandoned by a failed writer.
+                stats.coalesced = true;
+                return Ok(Next::Wait(busy));
+            }
             let claims = locks
                 .into_iter()
                 .map(|(name, lock)| (self.pending.remove(name).unwrap(), lock))
                 .collect();
-            return Ok(Next::Build(Batch { products, claims }));
+            return Ok(Next::Build(Batch {
+                products,
+                claims,
+                blockers: busy.len(),
+            }));
         }
         if self.pending.is_empty() {
             return Ok(Next::Done);
@@ -86,7 +97,31 @@ impl<'a> Queue<'a> {
         Ok(Next::Wait(busy))
     }
 
-    // Every remaining product requires at least one of these busy keys.
+    // A second native invocation repeats graph planning, SDK work and linking.
+    // Under contention on multiple keys, delay a smaller opening batch for
+    // one wakeup. Never delay for a single blocker or a tie.
+    fn coalesce(&self, ready: &BTreeMap<&str, store::Lock>, busy: &BTreeSet<&str>) -> Result<bool> {
+        if busy.len() < 2 || self.pending.len() <= 2 * ready.len() + busy.len() {
+            return Ok(false);
+        }
+        // A blocked product may include more libraries already being built
+        // by another process. Count only absent, unclaimed modules. This is
+        // a scheduling estimate, never evidence that a library is usable.
+        let mut deferred = 0;
+        for (&name, target) in &self.pending {
+            if ready.contains_key(name) || busy.contains(name) || target.entry.try_exists()? {
+                continue;
+            }
+            if store::try_lock(&target.entry.with_extension("lock"))?.is_some() {
+                deferred += 1;
+                if deferred > ready.len() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     // Hold no claims here. The next pass checks the bytes under lock even
     // when an owner exits without publishing.
     pub fn wait(&self, busy: BTreeSet<&str>, stats: &mut Stats) -> Result<()> {
@@ -101,7 +136,7 @@ impl<'a> Queue<'a> {
             .map(|name| self.pending[name].entry.with_extension("lock"))
             .collect::<Vec<_>>();
         if let [path] = paths.as_slice() {
-            // All products depend on this key. Let the kernel wake us.
+            // All remaining products depend on this key. Let the kernel wake us.
             drop(store::lock(path)?);
         } else {
             // Advisory locks have no wait-any operation. Recheck just the
@@ -189,6 +224,7 @@ mod tests {
             panic!("expected ready work")
         };
         assert_eq!(names(&batch), ["A", "B", "Base"]);
+        assert_eq!(batch.blockers, 1);
         assert_eq!(
             batch
                 .products
@@ -214,8 +250,71 @@ mod tests {
             panic!("expected ready work")
         };
         assert_eq!(names(&batch), ["Kit", "Leaf"]);
+        assert_eq!(batch.blockers, 0);
         assert!(queue.pending.is_empty() && hits.is_empty());
         assert_eq!(stats.contended, BTreeSet::from(["Leaf".to_owned()]));
+        Ok(())
+    }
+
+    #[test]
+    fn smaller_split_drops_all_claims_and_only_defers_once() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let recipes = ["A", "B", "Kit", "UI", "Extra"].map(recipe);
+        let products = [
+            product("Kit", &["A", "Kit"]),
+            product("UI", &["B", "UI"]),
+            product("Extra", &["Extra"]),
+        ];
+        let mut queue = queue(root.path(), &recipes, &products);
+        let mut hits = Vec::new();
+        let mut stats = Stats::default();
+        let first = store::lock(&root.path().join("A.lock"))?;
+        let last = store::lock(&root.path().join("B.lock"))?;
+        let Next::Wait(busy) = queue.claim(&mut hits, &mut stats)? else {
+            panic!("a second launch for just Extra would be wasteful")
+        };
+        assert!(stats.coalesced && stats.batches.is_empty());
+        assert_eq!(queue.pending.len(), 5);
+        for name in ["Extra", "Kit", "UI"] {
+            assert!(store::try_lock(&root.path().join(format!("{name}.lock")))?.is_some());
+        }
+        // Even if another producer wins the released key we cannot
+        // postpone ready work a second time.
+        drop(last);
+        queue.wait(busy, &mut stats)?;
+        let again = store::lock(&root.path().join("B.lock"))?;
+        let Next::Build(batch) = queue.claim(&mut hits, &mut stats)? else {
+            panic!("expected ready work after a wakeup")
+        };
+        assert_eq!(names(&batch), ["Extra"]);
+        assert_eq!(batch.blockers, 2);
+        drop((batch, first, again));
+        let Next::Build(batch) = queue.claim(&mut hits, &mut stats)? else {
+            panic!("expected to reclaim both failed producers")
+        };
+        assert_eq!(names(&batch), ["A", "B", "Kit", "UI"]);
+        Ok(())
+    }
+
+    #[test]
+    fn already_owned_dependents_do_not_justify_a_delay() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let recipes = ["A", "B", "Kit", "UI", "Extra"].map(recipe);
+        let products = [
+            product("Kit", &["A", "Kit"]),
+            product("UI", &["B", "UI"]),
+            product("Extra", &["Extra"]),
+        ];
+        let mut queue = queue(root.path(), &recipes, &products);
+        let mut stats = Stats::default();
+        let _first = store::lock(&root.path().join("A.lock"))?;
+        let _last = store::lock(&root.path().join("B.lock"))?;
+        let _kit = store::lock(&root.path().join("Kit.lock"))?;
+        let Next::Build(batch) = queue.claim(&mut vec![], &mut stats)? else {
+            panic!("only UI needs another batch, so start Extra now")
+        };
+        assert_eq!(names(&batch), ["Extra"]);
+        assert!(!stats.coalesced);
         Ok(())
     }
 
